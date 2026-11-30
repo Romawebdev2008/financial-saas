@@ -163,16 +163,43 @@
     }
   }
 
+  function canUser(permKey) {
+    const perms = Sync.getEffectivePermissions();
+    if (perms.isAdmin) return true;
+    return Boolean(perms[permKey]);
+  }
+
+  function isColEditableForUser(col, sheet) {
+    if (!col || !col.editable) return false;
+    if (Sync.isCurrentUserAdmin()) return true;
+    if (!sheet || sheet.type === "free") {
+      return canUser("editAttendance") || canUser("editEmployees") || canUser("editFinancials");
+    }
+    if (col.kind === "day") return canUser("editAttendance");
+    if (col.kind === "meta") return canUser("editEmployees");
+    if (col.kind === "rate") return canUser("viewFinancials") && canUser("editFinancials");
+    if (col.kind === "notes") return canUser("editAttendance") || canUser("editEmployees") || canUser("editFinancials");
+    return false;
+  }
+
+  function notifyPermissionDenied(customMsg) {
+    showToast("🔒 " + (customMsg || "ليس لديك صلاحية لتنفيذ هذا الإجراء (متاح عبر المسؤول admin)"), "info");
+  }
+
   function enterWorkspace(session, workbook) {
     ui.workbook = workbook && Array.isArray(workbook.sheets) && workbook.sheets.length > 0
       ? workbook
       : Engine.createDefaultWorkbook();
 
+    const isAdmin = Sync.isAdminUser(session.username);
     $("authScreen").classList.add("hidden");
     $("workspaceScreen").classList.remove("hidden");
-    $("lblCurrentUser").textContent = "👤 " + (session.displayName || session.username) + " (" + session.username + ")";
+    $("lblCurrentUser").textContent = (isAdmin ? "🛡️ " : "👤 ") + (session.displayName || session.username) + " (" + session.username + ")";
     $("lblDeviceBadge").textContent = "الجهاز: " + Sync.getDeviceId();
     $("inpWorkbookTitle").value = ui.workbook.workbookTitle || "سجل الحضور والنبطشيات والسهر الموحد";
+    if ($("btnOpenAdminModal")) {
+      $("btnOpenAdminModal").classList.toggle("hidden", !isAdmin);
+    }
 
     ui.activeCell = { r: 0, c: 1 };
     ui.selection = { r1: 0, c1: 1, r2: 0, c2: 1 };
@@ -232,7 +259,14 @@
   function renderStampButtons() {
     const container = $("stampButtonsContainer");
     container.innerHTML = "";
+    const allowStamps = canUser("editAttendance");
+    if (!allowStamps && ui.brushStamp !== null) {
+      ui.brushStamp = null;
+    }
     syncBrushModeUI();
+    if ($("btnToggleBrushMode")) {
+      $("btnToggleBrushMode").disabled = !allowStamps;
+    }
     const stamps = [
       { code: "ح", title: "حضور (ح)", bg: "#ecfdf5", color: "#047857" },
       { code: "ن", title: "نبطشية (ن)", bg: "#eff6ff", color: "#1d4ed8" },
@@ -257,7 +291,12 @@
       btn.style.background = st.bg;
       btn.style.color = st.color;
       btn.textContent = st.title;
+      btn.disabled = !allowStamps;
       btn.addEventListener("click", function () {
+        if (!canUser("editAttendance")) {
+          notifyPermissionDenied("صلاحية تسجيل وتعديل الحضور غير مفعلة لحسابك");
+          return;
+        }
         ui.lastStampCode = st.code;
         if (ui.brushStamp !== null) {
           ui.brushStamp = st.code;
@@ -283,8 +322,18 @@
 
     commitInlineEditIfAny(false);
 
-    ui.calcCache = Engine.computeSheetMatrix(sheet);
+    sheet._hideFinancials = !canUser("viewFinancials");
+    try {
+      ui.calcCache = Engine.computeSheetMatrix(sheet);
+    } finally {
+      delete sheet._hideFinancials;
+    }
+
+    const clamped = clampCoords(ui.activeCell.r, ui.activeCell.c);
+    ui.activeCell = clamped;
+
     syncRibbonControlsWithSheet(sheet);
+    renderStampButtons();
     renderSheetTabs();
     renderGrid(sheet, ui.calcCache);
     renderKPIs(sheet, ui.calcCache);
@@ -299,11 +348,50 @@
 
   function syncRibbonControlsWithSheet(sheet) {
     const isUnified = sheet.type === "unified";
-    $("selMonth").disabled = !isUnified;
-    $("inpYear").disabled = !isUnified;
+    const isAdmin = Sync.isCurrentUserAdmin();
+    const canManageSheets = canUser("manageSheets");
+    const canEditEmp = canUser("editEmployees");
+    const canViewFin = canUser("viewFinancials");
+    const canEditFin = canViewFin && canUser("editFinancials");
+    const canImport = canUser("importData");
+    const canExport = canUser("exportPrint");
+    const canAnyEdit = canUser("editAttendance") || canEditEmp || canEditFin || canManageSheets;
+
+    if ($("btnOpenAdminModal")) {
+      $("btnOpenAdminModal").classList.toggle("hidden", !isAdmin);
+    }
+    if ($("btnOpenCloudModal")) {
+      $("btnOpenCloudModal").classList.toggle("hidden", !isAdmin && Sync.hasCloudConfigured());
+    }
+    $("inpWorkbookTitle").readOnly = !canManageSheets;
+
+    $("btnUndo").disabled = !canAnyEdit;
+    $("btnRedo").disabled = !canAnyEdit;
+
+    $("selMonth").disabled = !isUnified || !canManageSheets;
+    $("inpYear").disabled = !isUnified || !canManageSheets;
     $("btnToggleDays").disabled = !isUnified;
-    $("btnOpenRatesModal").disabled = !isUnified;
-    $("btnCloneNextMonth").disabled = !isUnified;
+    $("btnOpenRatesModal").disabled = !isUnified || !canEditFin;
+    $("btnCloneNextMonth").disabled = !isUnified || !canManageSheets;
+
+    $("btnAddRow").disabled = !canEditEmp;
+    $("btnAdd5Rows").disabled = !canEditEmp;
+    $("btnDeleteRow").disabled = !canEditEmp;
+
+    $("btnBoldCell").disabled = !canAnyEdit;
+    $("inpCellBg").disabled = !canAnyEdit;
+    $("btnClearFormat").disabled = !canAnyEdit;
+
+    $("btnExportExcel").disabled = !canExport;
+    $("btnExportCsv").disabled = !canExport;
+    $("btnPrintSheet").disabled = !canExport;
+    $("btnImportCsv").disabled = !canImport;
+
+    $("btnAddUnifiedSheet").disabled = !canManageSheets;
+    $("btnAddFreeSheet").disabled = !canManageSheets;
+
+    const lockCfg = Sync.getExportLockSettings();
+    $("btnExportExcel").textContent = lockCfg.lockExcel ? "📥 تصدير Excel (.xlsx) 🔒" : "📥 تصدير Excel (.xlsx)";
 
     if (isUnified) {
       $("selMonth").value = String(sheet.month || 11);
@@ -328,36 +416,47 @@
     $("kpiTotAtt").textContent = Engine.formatMoney(calc.kpis.totAtt);
     $("kpiTotShift").textContent = Engine.formatMoney(calc.kpis.totShift);
     $("kpiTotOt").textContent = Engine.formatMoney(calc.kpis.totOt);
-    $("kpiNetMoney").textContent = Engine.formatMoney(calc.kpis.netTotal) + " ج.م";
+    const netEl = $("kpiNetMoney");
+    if (netEl) {
+      netEl.textContent = Engine.formatMoney(calc.kpis.netTotal) + " ج.م";
+      if (netEl.parentElement) {
+        netEl.parentElement.classList.toggle("hidden", !canUser("viewFinancials"));
+      }
+    }
   }
 
   function renderSheetTabs() {
     const list = $("sheetTabsList");
     list.innerHTML = "";
+    const canManage = canUser("manageSheets");
     ui.workbook.sheets.forEach(function (sh) {
       const tab = document.createElement("div");
       tab.className = "sheet-tab" + (sh.id === ui.workbook.activeSheetId ? " active" : "");
 
       const titleSpan = document.createElement("span");
       titleSpan.textContent = (sh.type === "free" ? "📄 " : "📊 ") + sh.title;
-      titleSpan.title = "نقر مزدوج لإعادة تسمية الورقة";
-      titleSpan.addEventListener("dblclick", function (ev) {
-        ev.stopPropagation();
-        const newName = window.prompt("أدخل الاسم الجديد للورقة:", sh.title);
-        if (newName && newName.trim()) {
-          sh.title = newName.trim();
-          renderAll(true);
-        }
-      });
+      if (canManage) {
+        titleSpan.title = "نقر مزدوج لإعادة تسمية الورقة";
+        titleSpan.addEventListener("dblclick", function (ev) {
+          ev.stopPropagation();
+          if (!canUser("manageSheets")) return;
+          const newName = window.prompt("أدخل الاسم الجديد للورقة:", sh.title);
+          if (newName && newName.trim()) {
+            sh.title = newName.trim();
+            renderAll(true);
+          }
+        });
+      }
       tab.appendChild(titleSpan);
 
-      if (ui.workbook.sheets.length > 1) {
+      if (ui.workbook.sheets.length > 1 && canManage) {
         const closeBtn = document.createElement("span");
         closeBtn.className = "tab-action";
         closeBtn.textContent = "✕";
         closeBtn.title = "حذف هذه الورقة";
         closeBtn.addEventListener("click", function (ev) {
           ev.stopPropagation();
+          if (!canUser("manageSheets")) return;
           if (window.confirm("هل تريد حذف الورقة (" + sh.title + ") نهائياً؟")) {
             ui.workbook.sheets = ui.workbook.sheets.filter(function (x) { return x.id !== sh.id; });
             if (ui.workbook.activeSheetId === sh.id) {
@@ -463,12 +562,18 @@
 
         if (col.sticky) td.classList.add(col.sticky);
         if (col.cellClass) td.classList.add(col.cellClass);
-        if (!col.editable) td.classList.add("readonly-calc");
+        if (!isColEditableForUser(col, sheet)) td.classList.add("readonly-calc");
 
         if (col.kind === "day") {
           td.classList.add("day-cell");
           if (col.isWeekend) td.classList.add("is-weekend-col");
           if (cellInfo.cssClass) td.classList.add(cellInfo.cssClass);
+        } else if (cellInfo.cssClass) {
+          td.classList.add(cellInfo.cssClass);
+        }
+
+        if (col.key === "national_id" && cellInfo.cssClass === "nid-warning") {
+          td.title = "تنبيه: الرقم القومي المصري يتكون من 14 رقماً (المدخل حالياً: " + String(cellInfo.display || "").length + ")";
         }
 
         // تطبيق التنسيقات المخصصة للخلية (خط عريض / لون تعبئة)
@@ -578,9 +683,11 @@
     const activeTd = tbody.querySelector('td[data-r="' + ui.activeCell.r + '"][data-c="' + ui.activeCell.c + '"]');
     if (activeTd) {
       activeTd.classList.add("cell-active");
-      // إضافة مقبض التعبئة السريعة في زاوية التحديد السفلى اليسرى (عند عدم تفعيل وضع الختم بالنقر)
+      const sheet = getActiveSheet();
+      const activeCol = ui.calcCache && ui.calcCache.cols[ui.activeCell.c];
+      // إضافة مقبض التعبئة السريعة في زاوية التحديد السفلى اليسرى (عند السماح بالتعديل وعدم تفعيل وضع الختم بالنقر)
       const cornerTd = tbody.querySelector('td[data-r="' + norm.maxR + '"][data-c="' + norm.maxC + '"]') || activeTd;
-      if (!ui.inlineEditing && ui.brushStamp === null) {
+      if (!ui.inlineEditing && ui.brushStamp === null && isColEditableForUser(activeCol, sheet)) {
         cornerTd.style.position = cornerTd.classList.contains("sticky-col-1") || cornerTd.classList.contains("sticky-col-2") ? "sticky" : "relative";
         const handle = document.createElement("div");
         handle.className = "fill-handle";
@@ -598,6 +705,14 @@
     }
   }
 
+  function getNationalIdHint(rawVal) {
+    const clean = Engine.normalizeNationalId(rawVal);
+    if (!clean) return "الرقم القومي للموظف (14 رقماً)";
+    if (/^\d{14}$/.test(clean)) return "الرقم القومي للموظف (14 رقماً ✓)";
+    if (/^\d+$/.test(clean)) return "⚠️ الرقم القومي يتكون من 14 رقماً (المدخل: " + clean.length + " من 14)";
+    return "⚠️ الرقم القومي يجب أن يتكون من 14 رقماً";
+  }
+
   function updateFormulaBar() {
     const sheet = getActiveSheet();
     if (!sheet || !ui.calcCache) return;
@@ -609,6 +724,7 @@
     $("lblCellAddress").textContent = Engine.colToLetter(c) + (r + 1);
     const fInput = $("inpFormulaBar");
     const hint = $("lblCellHint");
+    fInput.dir = col.key === "national_id" ? "ltr" : "";
 
     if (!col.editable) {
       const disp = ui.calcCache.displayMatrix[r] && ui.calcCache.displayMatrix[r][c]
@@ -617,12 +733,19 @@
       fInput.value = disp === undefined ? "" : String(disp);
       fInput.readOnly = true;
       hint.textContent = "🔒 عمود محسوب تلقائياً (" + col.title + ")";
+    } else if (!isColEditableForUser(col, sheet)) {
+      const rawLocked = sheet.rows[r] && sheet.rows[r][col.key] !== undefined ? sheet.rows[r][col.key] : "";
+      fInput.value = String(rawLocked);
+      fInput.readOnly = true;
+      hint.textContent = "🔒 للعرض فقط حسب صلاحيات حسابك (" + col.title + ")";
     } else {
       const raw = sheet.rows[r] && sheet.rows[r][col.key] !== undefined ? sheet.rows[r][col.key] : "";
       fInput.value = String(raw);
       fInput.readOnly = false;
       if (col.kind === "day") {
         hint.textContent = "رموز اليوم: ح | ن | س | س3 | ح+ن | ح+س2 | غ | إ | م | ر | ع";
+      } else if (col.key === "national_id") {
+        hint.textContent = getNationalIdHint(raw);
       } else {
         hint.textContent = col.title + " (يدعم القيم والمعادلات مثل =SUM أو =150*2)";
       }
@@ -640,14 +763,17 @@
       const rowArr = ui.calcCache.displayMatrix[r];
       if (!rowArr) continue;
       for (let c = norm.minC; c <= norm.maxC; c++) {
-        if (ui.calcCache.cols[c] && ui.calcCache.cols[c].hidden) continue;
+        const col = ui.calcCache.cols[c];
+        if (col && col.hidden) continue;
         const v = rowArr[c] ? rowArr[c].display : "";
         if (v !== "" && v !== null && v !== undefined) {
           nonEmpty++;
-          const num = Number(v);
-          if (!isNaN(num) && String(v).trim() !== "") {
-            numCount++;
-            sum += num;
+          if (!col || col.key !== "national_id") {
+            const num = Number(v);
+            if (!isNaN(num) && String(v).trim() !== "") {
+              numCount++;
+              sum += num;
+            }
           }
         }
       }
@@ -666,6 +792,10 @@
       showToast("هذه الخلية تُحسب تلقائياً من أيام الشهر والأسعار", "info");
       return;
     }
+    if (!isColEditableForUser(col, sheet)) {
+      notifyPermissionDenied("غير مسموح لحسابك بتعديل عمود (" + col.title + ")");
+      return;
+    }
 
     commitInlineEditIfAny(false);
 
@@ -680,6 +810,12 @@
     const inp = document.createElement("input");
     inp.type = "text";
     inp.className = "inline-cell-editor";
+    if (col.key === "national_id") {
+      inp.classList.add("ltr-cell-editor");
+      inp.dir = "ltr";
+      inp.inputMode = "numeric";
+      inp.placeholder = "14 رقماً";
+    }
     inp.value = startVal;
     td.appendChild(inp);
     inp.focus();
@@ -690,9 +826,16 @@
     }
 
     ui.inlineEditing = { r: r, c: c, inputEl: inp, originalVal: currentRaw };
+    if (col.key === "national_id") {
+      $("inpFormulaBar").value = inp.value;
+      $("lblCellHint").textContent = getNationalIdHint(inp.value);
+    }
 
     inp.addEventListener("input", function () {
       $("inpFormulaBar").value = inp.value;
+      if (col.key === "national_id") {
+        $("lblCellHint").textContent = getNationalIdHint(inp.value);
+      }
     });
 
     inp.addEventListener("keydown", function (ev) {
@@ -719,7 +862,7 @@
     const sheet = getActiveSheet();
     if (!sheet || !ui.calcCache) return;
     const col = ui.calcCache.cols[edit.c];
-    if (!col || !col.editable) return;
+    if (!isColEditableForUser(col, sheet)) return;
 
     const newVal = edit.inputEl.value.trim();
     const oldVal = String(sheet.rows[edit.r][col.key] !== undefined ? sheet.rows[edit.r][col.key] : "");
@@ -738,6 +881,10 @@
 
   function normalizeTypedValue(val, col) {
     if (val === "") return "";
+    if (col.key === "national_id") {
+      if (val.startsWith("=") && !/^="[^"]*"$/.test(val)) return val;
+      return Engine.normalizeNationalId(val);
+    }
     if (val.startsWith("=")) return val;
     if (col.kind === "rate" || col.kind === "free") {
       const num = Number(val);
@@ -752,12 +899,17 @@
     const norm = getNormalizedSelection();
     let changed = false;
     let pushedUndo = false;
+    let blockedByPerm = false;
 
     for (let r = norm.minR; r <= norm.maxR; r++) {
       for (let c = norm.minC; c <= norm.maxC; c++) {
         const col = ui.calcCache.cols[c];
         if (!col || col.hidden || !col.editable) continue;
         if (onlyDaysIfStamp && sheet.type === "unified" && col.kind !== "day") continue;
+        if (!isColEditableForUser(col, sheet)) {
+          blockedByPerm = true;
+          continue;
+        }
 
         if (!pushedUndo) {
           pushUndoSnapshot();
@@ -770,6 +922,8 @@
 
     if (changed) {
       renderAll(true);
+    } else if (blockedByPerm) {
+      notifyPermissionDenied("ليس لديك صلاحية لتعديل الخلايا المحددة");
     } else if (onlyDaysIfStamp && sheet.type === "unified") {
       showToast("حدد خلية أو مجموعة خلايا في أعمدة أيام الشهر (1-31) لتطبيق الختم السريع", "info");
     }
@@ -822,12 +976,16 @@
     const rowsText = tsvText.replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n");
     if (rowsText.length > 1 && rowsText[rowsText.length - 1] === "") rowsText.pop();
 
-    pushUndoSnapshot();
     const startR = ui.activeCell.r;
     const startC = ui.activeCell.c;
+    let changed = false;
+    let pushedUndo = false;
 
     rowsText.forEach(function (line, rOffset) {
       const targetR = startR + rOffset;
+      if (targetR >= sheet.rows.length && !canUser("editEmployees")) {
+        return;
+      }
       while (sheet.rows.length <= targetR) {
         sheet.rows.push({});
       }
@@ -838,15 +996,24 @@
           colCursor++;
         }
         const col = ui.calcCache.cols[colCursor];
-        if (col && col.editable) {
+        if (col && isColEditableForUser(col, sheet)) {
+          if (!pushedUndo) {
+            pushUndoSnapshot();
+            pushedUndo = true;
+          }
           sheet.rows[targetR][col.key] = normalizeTypedValue(cellVal.trim(), col);
+          changed = true;
         }
         colCursor++;
       });
     });
 
-    renderAll(true);
-    showToast("تم لصق البيانات بنجاح");
+    if (changed) {
+      renderAll(true);
+      showToast("تم لصق البيانات بنجاح");
+    } else {
+      notifyPermissionDenied("لا تملك صلاحية اللصق في الأعمدة المحددة");
+    }
   }
 
   // ==========================================================================
@@ -873,6 +1040,10 @@
   }
 
   function openRatesModal() {
+    if (!canUser("viewFinancials") || !canUser("editFinancials")) {
+      notifyPermissionDenied("صلاحية تعديل الأسعار وقواعد الحساب غير مفعلة لحسابك");
+      return;
+    }
     const sheet = getActiveSheet();
     if (!sheet || sheet.type !== "unified") return;
     const settings = sheet.settings || {};
@@ -890,6 +1061,10 @@
   }
 
   function applyRatesAndSettings() {
+    if (!canUser("viewFinancials") || !canUser("editFinancials")) {
+      notifyPermissionDenied();
+      return;
+    }
     const sheet = getActiveSheet();
     if (!sheet || sheet.type !== "unified") return;
 
@@ -916,6 +1091,195 @@
     $("ratesModal").classList.add("hidden");
     renderAll(true);
     showToast("تم تطبيق الفئات المالية وقواعد الاحتساب على الورقة");
+  }
+
+  // ==========================================================================
+  // 5-ب. لوحة تحكم المسؤول (لكل مستخدم يبدأ اسمه بـ admin) — صلاحيات اليوزرات وقفل الإكسيل
+  // ==========================================================================
+  const adminPanelState = {
+    selectedTarget: "__default__", // "__default__" أو اسم المستخدم
+    defaultPermissions: null,
+    usersMap: {} // { username: { username, displayName, isAdmin, permissions } }
+  };
+
+  const ROLE_PRESETS = {
+    viewer: {
+      active: true, editAttendance: false, editEmployees: false,
+      viewFinancials: true, editFinancials: false, manageSheets: false,
+      importData: false, exportPrint: true
+    },
+    attendance: {
+      active: true, editAttendance: true, editEmployees: false,
+      viewFinancials: false, editFinancials: false, manageSheets: false,
+      importData: false, exportPrint: true
+    },
+    hr: {
+      active: true, editAttendance: true, editEmployees: true,
+      viewFinancials: false, editFinancials: false, manageSheets: false,
+      importData: true, exportPrint: true
+    },
+    full: {
+      active: true, editAttendance: true, editEmployees: true,
+      viewFinancials: true, editFinancials: true, manageSheets: true,
+      importData: true, exportPrint: true
+    },
+    blocked: {
+      active: false, editAttendance: false, editEmployees: false,
+      viewFinancials: false, editFinancials: false, manageSheets: false,
+      importData: false, exportPrint: false
+    }
+  };
+
+  function loadAdminPanelDraftFromSync(preserveUnsavedEdits) {
+    const acl = Sync.getAclConfig();
+    const list = Sync.getManagedUsersList();
+    if (!preserveUnsavedEdits || !adminPanelState.defaultPermissions) {
+      adminPanelState.defaultPermissions = Object.assign({}, acl.defaultPermissions);
+    }
+    const prevMap = preserveUnsavedEdits ? adminPanelState.usersMap : {};
+    const nextMap = {};
+    list.forEach(function (item) {
+      const existingDraft = prevMap[item.username];
+      nextMap[item.username] = {
+        username: item.username,
+        displayName: item.displayName || (existingDraft && existingDraft.displayName) || item.username,
+        isAdmin: Boolean(item.isAdmin),
+        permissions: existingDraft && !item.isAdmin
+          ? Object.assign({}, existingDraft.permissions)
+          : Object.assign({}, item.permissions)
+      };
+    });
+    adminPanelState.usersMap = nextMap;
+    if (!preserveUnsavedEdits || (adminPanelState.selectedTarget !== "__default__" && !adminPanelState.usersMap[adminPanelState.selectedTarget])) {
+      const firstNonAdmin = list.find(function (u) { return !u.isAdmin; });
+      adminPanelState.selectedTarget = firstNonAdmin ? firstNonAdmin.username : "__default__";
+    }
+    if (!preserveUnsavedEdits) {
+      const expCfg = Sync.getExportLockSettings();
+      $("chkLockExcelExport").checked = expCfg.lockExcel !== false;
+      $("inpExcelLockPassword").value = expCfg.lockPassword || "Admin@2026";
+    }
+  }
+
+  function readPermCheckboxesFromUI() {
+    const viewFin = $("chkPermViewFin").checked;
+    return {
+      active: $("chkPermActive").checked,
+      editAttendance: $("chkPermEditAtt").checked,
+      editEmployees: $("chkPermEditEmp").checked,
+      viewFinancials: viewFin,
+      editFinancials: viewFin ? $("chkPermEditFin").checked : false,
+      manageSheets: $("chkPermManageSheets").checked,
+      importData: $("chkPermImport").checked,
+      exportPrint: $("chkPermExport").checked
+    };
+  }
+
+  function syncDraftWithCurrentCheckboxes() {
+    const t = adminPanelState.selectedTarget;
+    if (t === "__default__") {
+      adminPanelState.defaultPermissions = readPermCheckboxesFromUI();
+    } else if (adminPanelState.usersMap[t] && !adminPanelState.usersMap[t].isAdmin) {
+      adminPanelState.usersMap[t].permissions = readPermCheckboxesFromUI();
+    }
+  }
+
+  function summarizeRoleBadge(uItem) {
+    if (uItem.isAdmin) return "🛡️ مسؤول";
+    const p = uItem.permissions || {};
+    if (!p.active) return "🚫 موقوف";
+    if (!p.editAttendance && !p.editEmployees && !p.editFinancials) return "👁️ مشاهد";
+    if (p.editAttendance && !p.viewFinancials) return "📝 حضور";
+    if (p.editAttendance && p.editEmployees && p.editFinancials) return "✅ كامل";
+    return "⚙️ مخصص";
+  }
+
+  function renderAdminPanelUI() {
+    const chipsContainer = $("adminUsersChips");
+    chipsContainer.innerHTML = "";
+
+    // شريحة الصلاحيات الافتراضية للمستخدمين الجدد
+    const defChip = document.createElement("button");
+    defChip.type = "button";
+    defChip.className = "user-perm-chip" + (adminPanelState.selectedTarget === "__default__" ? " active" : "");
+    defChip.textContent = "⚙️ افتراضي لأي يوزر جديد";
+    defChip.addEventListener("click", function () {
+      syncDraftWithCurrentCheckboxes();
+      adminPanelState.selectedTarget = "__default__";
+      renderAdminPanelUI();
+    });
+    chipsContainer.appendChild(defChip);
+
+    Object.keys(adminPanelState.usersMap).sort().forEach(function (uKey) {
+      const item = adminPanelState.usersMap[uKey];
+      const chip = document.createElement("button");
+      chip.type = "button";
+      chip.className = "user-perm-chip" + (adminPanelState.selectedTarget === uKey ? " active" : "") + (!item.isAdmin && item.permissions && !item.permissions.active ? " is-blocked" : "");
+      const uSpan = document.createElement("span");
+      uSpan.className = "chip-uname";
+      uSpan.textContent = item.username;
+      const rSpan = document.createElement("span");
+      rSpan.className = "chip-role";
+      rSpan.textContent = summarizeRoleBadge(item);
+      chip.appendChild(uSpan);
+      chip.appendChild(rSpan);
+      chip.addEventListener("click", function () {
+        syncDraftWithCurrentCheckboxes();
+        adminPanelState.selectedTarget = uKey;
+        renderAdminPanelUI();
+      });
+      chipsContainer.appendChild(chip);
+    });
+
+    const target = adminPanelState.selectedTarget;
+    const isDefault = target === "__default__";
+    const uObj = !isDefault ? adminPanelState.usersMap[target] : null;
+    const isTargetAdmin = Boolean(uObj && uObj.isAdmin);
+
+    if (isDefault) {
+      $("lblAdminTargetTitle").textContent = "⚙️ الصلاحيات الافتراضية لأي مستخدم جديد (لا يبدأ بـ admin)";
+    } else if (uObj) {
+      $("lblAdminTargetTitle").textContent = "👤 صلاحيات المستخدم: " + uObj.username + (uObj.displayName && uObj.displayName !== uObj.username ? " (" + uObj.displayName + ")" : "");
+    }
+
+    const currentSessionUser = Sync.getSession() ? Sync.getSession().username : "";
+    $("btnAdminDeleteUser").classList.toggle("hidden", isDefault || !uObj || uObj.username === currentSessionUser);
+    $("adminTargetAdminBadge").classList.toggle("hidden", !isTargetAdmin);
+    $("adminPermControlsWrap").classList.toggle("hidden", isTargetAdmin);
+
+    if (!isTargetAdmin) {
+      const p = isDefault ? adminPanelState.defaultPermissions : (uObj ? uObj.permissions : adminPanelState.defaultPermissions);
+      $("chkPermActive").checked = Boolean(p.active);
+      $("chkPermActive").disabled = isDefault; // الحسابات الافتراضية مفعلة، ويمكن إيقاف حساب بعينه
+      $("chkPermEditAtt").checked = Boolean(p.editAttendance);
+      $("chkPermEditEmp").checked = Boolean(p.editEmployees);
+      $("chkPermViewFin").checked = Boolean(p.viewFinancials);
+      $("chkPermEditFin").checked = Boolean(p.viewFinancials && p.editFinancials);
+      $("chkPermEditFin").disabled = !p.viewFinancials;
+      $("chkPermManageSheets").checked = Boolean(p.manageSheets);
+      $("chkPermImport").checked = Boolean(p.importData);
+      $("chkPermExport").checked = Boolean(p.exportPrint);
+    }
+  }
+
+  async function openAdminModal() {
+    if (!Sync.isCurrentUserAdmin()) {
+      notifyPermissionDenied("لوحة التحكم متاحة فقط لحسابات المسؤول التي تبدأ بـ admin");
+      return;
+    }
+    loadAdminPanelDraftFromSync(false);
+    renderAdminPanelUI();
+    $("adminModal").classList.remove("hidden");
+
+    if (Sync.hasCloudConfigured()) {
+      await Sync.syncCloudAclQuietly(true);
+      loadAdminPanelDraftFromSync(true);
+      renderAdminPanelUI();
+    }
+  }
+
+  function closeAdminModal() {
+    $("adminModal").classList.add("hidden");
   }
 
   function updateStatusModeLabel() {
@@ -948,7 +1312,7 @@
 
     // أحداث الشريط العلوي
     $("inpWorkbookTitle").addEventListener("change", function () {
-      if (!ui.workbook) return;
+      if (!ui.workbook || !canUser("manageSheets")) return;
       ui.workbook.workbookTitle = $("inpWorkbookTitle").value.trim() || "سجل الحضور والنبطشيات والسهر";
       Sync.scheduleSave(ui.workbook, getActiveSheet());
     });
@@ -960,7 +1324,17 @@
       });
     }
 
-    $("syncStatusPill").addEventListener("click", openCloudModal);
+    if ($("btnOpenAdminModal")) {
+      $("btnOpenAdminModal").addEventListener("click", openAdminModal);
+    }
+
+    $("syncStatusPill").addEventListener("click", function () {
+      if (!Sync.isCurrentUserAdmin() && Sync.hasCloudConfigured()) {
+        showToast("☁️ الاتصال السحابي مفعل تلقائياً", "info");
+        return;
+      }
+      openCloudModal();
+    });
     $("btnOpenCloudModal").addEventListener("click", openCloudModal);
 
     $("btnSyncNow").addEventListener("click", async function () {
@@ -992,6 +1366,7 @@
     $("btnRedo").addEventListener("click", performRedo);
 
     $("selMonth").addEventListener("change", function () {
+      if (!canUser("manageSheets")) { notifyPermissionDenied(); return; }
       const sheet = getActiveSheet();
       if (!sheet || sheet.type !== "unified") return;
       sheet.month = Number($("selMonth").value);
@@ -1003,6 +1378,7 @@
     });
 
     $("inpYear").addEventListener("change", function () {
+      if (!canUser("manageSheets")) { notifyPermissionDenied(); return; }
       const sheet = getActiveSheet();
       if (!sheet || sheet.type !== "unified") return;
       const y = Math.max(2020, Math.min(2099, Number($("inpYear").value || 2026)));
@@ -1026,6 +1402,7 @@
     });
 
     $("btnAddRow").addEventListener("click", function () {
+      if (!canUser("editEmployees")) { notifyPermissionDenied("لا تملك صلاحية إضافة موظفين"); return; }
       const sheet = getActiveSheet();
       if (!sheet) return;
       pushUndoSnapshot();
@@ -1034,6 +1411,7 @@
       sheet.rows.push({
         code: nextCode,
         name: "",
+        national_id: "",
         dept: "",
         rate_att: last.rate_att !== undefined ? last.rate_att : "",
         rate_shift: last.rate_shift !== undefined ? last.rate_shift : "",
@@ -1043,6 +1421,7 @@
     });
 
     $("btnAdd5Rows").addEventListener("click", function () {
+      if (!canUser("editEmployees")) { notifyPermissionDenied("لا تملك صلاحية إضافة صفوف"); return; }
       const sheet = getActiveSheet();
       if (!sheet) return;
       pushUndoSnapshot();
@@ -1052,6 +1431,7 @@
         sheet.rows.push({
           code: nextCode,
           name: "",
+          national_id: "",
           dept: "",
           rate_att: last.rate_att !== undefined ? last.rate_att : "",
           rate_shift: last.rate_shift !== undefined ? last.rate_shift : "",
@@ -1062,6 +1442,7 @@
     });
 
     $("btnDeleteRow").addEventListener("click", function () {
+      if (!canUser("editEmployees")) { notifyPermissionDenied("لا تملك صلاحية حذف صفوف الموظفين"); return; }
       const sheet = getActiveSheet();
       if (!sheet || sheet.rows.length <= 1) return;
       pushUndoSnapshot();
@@ -1075,6 +1456,7 @@
 
     // تنسيق الخلايا
     $("btnBoldCell").addEventListener("click", function () {
+      if (!canUser("editAttendance") && !canUser("editEmployees") && !canUser("editFinancials")) { notifyPermissionDenied(); return; }
       const sheet = getActiveSheet();
       if (!sheet) return;
       pushUndoSnapshot();
@@ -1092,6 +1474,7 @@
     });
 
     $("inpCellBg").addEventListener("input", function () {
+      if (!canUser("editAttendance") && !canUser("editEmployees") && !canUser("editFinancials")) return;
       const sheet = getActiveSheet();
       if (!sheet) return;
       pushUndoSnapshot();
@@ -1108,6 +1491,7 @@
     });
 
     $("btnClearFormat").addEventListener("click", function () {
+      if (!canUser("editAttendance") && !canUser("editEmployees") && !canUser("editFinancials")) { notifyPermissionDenied(); return; }
       const sheet = getActiveSheet();
       if (!sheet || !sheet.styles) return;
       pushUndoSnapshot();
@@ -1123,6 +1507,7 @@
     $("btnOpenRatesModal").addEventListener("click", openRatesModal);
 
     $("btnCloneNextMonth").addEventListener("click", function () {
+      if (!canUser("manageSheets")) { notifyPermissionDenied("لا تملك صلاحية ترحيل أو إنشاء أوراق جديدة"); return; }
       const sheet = getActiveSheet();
       if (!sheet || sheet.type !== "unified") return;
       let nextMonth = Number(sheet.month) + 1;
@@ -1143,64 +1528,70 @@
       showToast("تم إنشاء ورقة (" + newSheet.title + ") مع نقل أسماء الموظفين وأسعارهم تلقائياً!");
     });
 
-    // التصدير والاستيراد والطباعة
+    // التصدير (مقفل ضد التعديل تلقائياً) والاستيراد (يدعم .xlsx و .xls و .csv) والطباعة
     $("btnExportExcel").addEventListener("click", function () {
+      if (!canUser("exportPrint")) { notifyPermissionDenied("لا تملك صلاحية تصدير الملفات"); return; }
       const sheet = getActiveSheet();
-      if (sheet) Engine.exportSheetToExcelXML(sheet, ui.workbook.orgName);
+      if (!sheet) return;
+      const lockCfg = Sync.getExportLockSettings();
+      const exportClone = Object.assign({}, sheet, { _hideFinancials: !canUser("viewFinancials") });
+      Engine.exportSheetToExcelXML(exportClone, ui.workbook.orgName, {
+        locked: lockCfg.lockExcel !== false,
+        password: lockCfg.lockPassword || "Admin@2026"
+      });
+      showToast(lockCfg.lockExcel !== false ? "📥 تم تصدير ملف Excel (.xlsx) مقفلاً ضد التعديل 🔒" : "📥 تم تصدير ملف Excel (.xlsx)");
     });
 
     $("btnExportCsv").addEventListener("click", function () {
+      if (!canUser("exportPrint")) { notifyPermissionDenied("لا تملك صلاحية التصدير"); return; }
       const sheet = getActiveSheet();
-      if (sheet) Engine.exportSheetToCSV(sheet);
+      if (!sheet) return;
+      const exportClone = Object.assign({}, sheet, { _hideFinancials: !canUser("viewFinancials") });
+      Engine.exportSheetToCSV(exportClone);
     });
 
     $("btnImportCsv").addEventListener("click", function () {
+      if (!canUser("importData")) { notifyPermissionDenied("لا تملك صلاحية استيراد الملفات"); return; }
       $("fileImportCsv").click();
     });
 
-    $("fileImportCsv").addEventListener("change", function (ev) {
+    $("fileImportCsv").addEventListener("change", async function (ev) {
       const file = ev.target.files && ev.target.files[0];
-      if (!file) return;
-      const reader = new FileReader();
-      reader.onload = function () {
-        const text = String(reader.result || "");
-        const lines = text.replace(/\r\n/g, "\n").split("\n").filter(function (l) { return l.trim() !== ""; });
-        if (lines.length < 2) return;
-        const sheet = getActiveSheet();
-        if (!sheet) return;
-        pushUndoSnapshot();
-        const cols = Engine.getSheetColumns(sheet);
-        const importedRows = [];
-        for (let i = 1; i < lines.length; i++) {
-          const cells = lines[i].split(",");
-          if (cells[0] && cells[0].trim() === "الإجمالي") continue;
-          const obj = {};
-          let colPtr = 0;
-          cells.forEach(function (val) {
-            while (colPtr < cols.length && cols[colPtr].hidden) colPtr++;
-            if (colPtr < cols.length && cols[colPtr].editable) {
-              obj[cols[colPtr].key] = normalizeTypedValue(val.replace(/^"|"$/g, "").trim(), cols[colPtr]);
-            }
-            colPtr++;
-          });
-          importedRows.push(obj);
-        }
-        if (importedRows.length > 0) {
-          sheet.rows = importedRows;
-          renderAll(true);
-          showToast("تم استيراد " + importedRows.length + " صف بنجاح");
-        }
-      };
-      reader.readAsText(file, "utf-8");
       ev.target.value = "";
+      if (!file) return;
+      if (!canUser("importData")) {
+        notifyPermissionDenied("لا تملك صلاحية استيراد الملفات");
+        return;
+      }
+      const sheet = getActiveSheet();
+      if (!sheet) return;
+
+      try {
+        const parsed = await window.ExcelIO.parseSpreadsheetFile(file);
+        const importedRows = window.ExcelIO.mapGridToSheetRows(parsed.rows, sheet, normalizeTypedValue);
+        if (!importedRows || importedRows.length === 0) {
+          showToast("لم يتم العثور على صفوف بيانات صالحة داخل الملف المختار", "error");
+          return;
+        }
+        pushUndoSnapshot();
+        sheet.rows = importedRows;
+        ui.activeCell = { r: 0, c: sheet.type === "unified" ? 1 : 0 };
+        ui.selection = { r1: ui.activeCell.r, c1: ui.activeCell.c, r2: ui.activeCell.r, c2: ui.activeCell.c };
+        renderAll(true);
+        showToast("✅ تم استيراد " + importedRows.length + " صف بنجاح من (" + file.name + ")");
+      } catch (err) {
+        showToast("❌ " + (err.message || "تعذر قراءة ملف الإكسيل المختار"), "error");
+      }
     });
 
     $("btnPrintSheet").addEventListener("click", function () {
+      if (!canUser("exportPrint")) { notifyPermissionDenied("لا تملك صلاحية الطباعة"); return; }
       window.print();
     });
 
     // وضع الفرشاة / الختم المباشر
     $("btnToggleBrushMode").addEventListener("click", function () {
+      if (!canUser("editAttendance")) { notifyPermissionDenied("صلاحية تسجيل الحضور غير مفعلة لحسابك"); return; }
       if (ui.brushStamp === null) {
         ui.brushStamp = (ui.lastStampCode !== null && ui.lastStampCode !== undefined)
           ? ui.lastStampCode
@@ -1225,6 +1616,10 @@
         showToast("هذه الخلية تُحسب تلقائياً", "info");
         return;
       }
+      if (!isColEditableForUser(col, sheet)) {
+        notifyPermissionDenied("غير مسموح لحسابك بتعديل هذا العمود");
+        return;
+      }
       pushUndoSnapshot();
       sheet.rows[ui.activeCell.r][col.key] = normalizeTypedValue($("inpFormulaBar").value.trim(), col);
       renderAll(true);
@@ -1235,6 +1630,13 @@
         $("gridViewport").focus({ preventScroll: true });
       }
     }
+
+    $("inpFormulaBar").addEventListener("input", function () {
+      const col = ui.calcCache && ui.calcCache.cols[ui.activeCell.c];
+      if (col && col.key === "national_id") {
+        $("lblCellHint").textContent = getNationalIdHint($("inpFormulaBar").value);
+      }
+    });
 
     $("inpFormulaBar").addEventListener("keydown", function (ev) {
       if (ev.key === "Enter") {
@@ -1251,6 +1653,7 @@
 
     // إضافة أوراق عمل جديدة من الشريط السفلي
     $("btnAddUnifiedSheet").addEventListener("click", function () {
+      if (!canUser("manageSheets")) { notifyPermissionDenied("لا تملك صلاحية إضافة أوراق جديدة"); return; }
       const curr = getActiveSheet();
       const newSheet = Engine.createUnifiedSheet({
         templateEmployees: curr && curr.type === "unified" ? curr.rows : null
@@ -1262,6 +1665,7 @@
     });
 
     $("btnAddFreeSheet").addEventListener("click", function () {
+      if (!canUser("manageSheets")) { notifyPermissionDenied("لا تملك صلاحية إضافة أوراق جديدة"); return; }
       const newSheet = Engine.createFreeSheet("ورقة حرة " + (ui.workbook.sheets.length + 1));
       ui.workbook.sheets.push(newSheet);
       ui.workbook.activeSheetId = newSheet.id;
@@ -1375,7 +1779,7 @@
       if (ui.brushStamp !== null) {
         const sheet = getActiveSheet();
         const col = ui.calcCache && ui.calcCache.cols[c];
-        if (sheet && col && col.editable && (sheet.type === "free" || col.kind === "day")) {
+        if (sheet && col && isColEditableForUser(col, sheet) && (sheet.type === "free" || col.kind === "day")) {
           ev.preventDefault();
           const currentVal = String(sheet.rows[r][col.key] !== undefined ? sheet.rows[r][col.key] : "").trim();
           const nextVal = (ui.brushStamp !== "" && currentVal === ui.brushStamp) ? "" : ui.brushStamp;
@@ -1412,7 +1816,7 @@
       if (ui.isBrushPainting && ui.brushStamp !== null) {
         const sheet = getActiveSheet();
         const col = ui.calcCache && ui.calcCache.cols[c];
-        if (sheet && col && col.editable && (sheet.type === "free" || col.kind === "day")) {
+        if (sheet && col && isColEditableForUser(col, sheet) && (sheet.type === "free" || col.kind === "day")) {
           paintBrushCellInPlace(sheet, col, r, c, ui.brushDragValue, td);
           ui.lastBrushStampAt = Date.now();
         }
@@ -1451,7 +1855,7 @@
       const c = parseInt(td.dataset.c, 10);
       const sheet = getActiveSheet();
       const col = ui.calcCache && ui.calcCache.cols[c];
-      if (sheet && col && col.editable && (sheet.type === "free" || col.kind === "day")) {
+      if (sheet && col && isColEditableForUser(col, sheet) && (sheet.type === "free" || col.kind === "day")) {
         const currentVal = String(sheet.rows[r][col.key] !== undefined ? sheet.rows[r][col.key] : "").trim();
         const nextVal = (ui.brushStamp !== "" && currentVal === ui.brushStamp) ? "" : ui.brushStamp;
         pushUndoSnapshot();
@@ -1477,7 +1881,13 @@
     // اختصارات لوحة المفاتيح الشاملة مثل برنامج الإكسيل
     window.addEventListener("keydown", function (ev) {
       if ($("workspaceScreen").classList.contains("hidden")) return;
-      if (!$("cloudModal").classList.contains("hidden") || !$("ratesModal").classList.contains("hidden")) return;
+      if (
+        !$("cloudModal").classList.contains("hidden") ||
+        !$("ratesModal").classList.contains("hidden") ||
+        ($("adminModal") && !$("adminModal").classList.contains("hidden"))
+      ) {
+        return;
+      }
 
       const activeTag = document.activeElement ? document.activeElement.tagName : "";
       if (activeTag === "INPUT" || activeTag === "TEXTAREA" || activeTag === "SELECT") {
@@ -1633,7 +2043,131 @@
     });
     $("btnApplyRatesSettings").addEventListener("click", applyRatesAndSettings);
 
-    // مستمعات حالة المزامنة وتحديثات الأجهزة الأخرى اللحظية
+    // أحداث لوحة تحكم صلاحيات المستخدمين (admin)
+    if ($("btnCloseAdminModal")) {
+      $("btnCloseAdminModal").addEventListener("click", closeAdminModal);
+    }
+
+    const permChkIds = [
+      "chkPermActive", "chkPermEditAtt", "chkPermEditEmp",
+      "chkPermViewFin", "chkPermEditFin", "chkPermManageSheets",
+      "chkPermImport", "chkPermExport"
+    ];
+    permChkIds.forEach(function (cid) {
+      const el = $(cid);
+      if (!el) return;
+      el.addEventListener("change", function () {
+        if (cid === "chkPermViewFin" && !$("chkPermViewFin").checked) {
+          $("chkPermEditFin").checked = false;
+        }
+        $("chkPermEditFin").disabled = !$("chkPermViewFin").checked;
+        syncDraftWithCurrentCheckboxes();
+        renderAdminPanelUI();
+      });
+    });
+
+    document.querySelectorAll(".preset-pill[data-preset]").forEach(function (pill) {
+      pill.addEventListener("click", function () {
+        const presetKey = pill.getAttribute("data-preset");
+        const preset = ROLE_PRESETS[presetKey];
+        if (!preset) return;
+        const isDef = adminPanelState.selectedTarget === "__default__";
+        const copy = Object.assign({}, preset, isDef ? { active: true } : {});
+        if (isDef) {
+          adminPanelState.defaultPermissions = copy;
+        } else if (adminPanelState.usersMap[adminPanelState.selectedTarget] && !adminPanelState.usersMap[adminPanelState.selectedTarget].isAdmin) {
+          adminPanelState.usersMap[adminPanelState.selectedTarget].permissions = copy;
+        }
+        renderAdminPanelUI();
+      });
+    });
+
+    if ($("btnAdminAddUser")) {
+      $("btnAdminAddUser").addEventListener("click", async function () {
+        const rawUser = $("inpAdminNewUser").value.trim().toLowerCase();
+        const rawName = $("inpAdminNewName").value.trim();
+        const rawPass = $("inpAdminNewPass").value;
+        if (!rawUser) {
+          showToast("أدخل اسم المستخدم (Username) أولاً", "error");
+          return;
+        }
+        syncDraftWithCurrentCheckboxes();
+        const btn = $("btnAdminAddUser");
+        btn.disabled = true;
+        try {
+          const res = await Sync.adminUpsertUserAccount({
+            username: rawUser,
+            displayName: rawName || rawUser,
+            password: rawPass,
+            permissions: adminPanelState.usersMap[rawUser]
+              ? adminPanelState.usersMap[rawUser].permissions
+              : adminPanelState.defaultPermissions
+          });
+          $("inpAdminNewUser").value = "";
+          $("inpAdminNewName").value = "";
+          $("inpAdminNewPass").value = "";
+          loadAdminPanelDraftFromSync(true);
+          adminPanelState.selectedTarget = res.username;
+          renderAdminPanelUI();
+          showToast(
+            res.createdAccount
+              ? "✅ تم إنشاء حساب (" + res.username + ") وإضافته لقائمة الصلاحيات!"
+              : "✅ تم إدراج وتحديد المستخدم (" + res.username + ") لضبط صلاحياته"
+          );
+        } catch (err) {
+          showToast(err.message || "تعذر إضافة المستخدم", "error");
+        } finally {
+          btn.disabled = false;
+        }
+      });
+    }
+
+    if ($("btnAdminDeleteUser")) {
+      $("btnAdminDeleteUser").addEventListener("click", async function () {
+        const target = adminPanelState.selectedTarget;
+        if (!target || target === "__default__") return;
+        if (!window.confirm("هل تريد حذف المستخدم (" + target + ") من سجل الصلاحيات؟")) return;
+        try {
+          await Sync.adminRemoveUserFromAcl(target);
+          adminPanelState.selectedTarget = "__default__";
+          loadAdminPanelDraftFromSync(false);
+          renderAdminPanelUI();
+          showToast("تم حذف المستخدم من قائمة الصلاحيات");
+        } catch (err) {
+          showToast(err.message || "تعذر الحذف", "error");
+        }
+      });
+    }
+
+    if ($("btnSaveAdminSettings")) {
+      $("btnSaveAdminSettings").addEventListener("click", async function () {
+        syncDraftWithCurrentCheckboxes();
+        const btn = $("btnSaveAdminSettings");
+        btn.disabled = true;
+        const origText = btn.textContent;
+        btn.textContent = "جاري حفظ ومزامنة الصلاحيات...";
+        try {
+          await Sync.saveAdminAclSettings({
+            defaultPermissions: adminPanelState.defaultPermissions,
+            exportSettings: {
+              lockExcel: $("chkLockExcelExport").checked,
+              lockPassword: $("inpExcelLockPassword").value.trim() || "Admin@2026"
+            },
+            users: adminPanelState.usersMap
+          });
+          closeAdminModal();
+          renderAll(false);
+          showToast("🛡️ تم حفظ صلاحيات المستخدمين وإعدادات قفل التصدير ومزامنتها بنجاح!");
+        } catch (err) {
+          showToast(err.message || "تعذر حفظ الصلاحيات", "error");
+        } finally {
+          btn.disabled = false;
+          btn.textContent = origText;
+        }
+      });
+    }
+
+    // مستمعات حالة المزامنة وتحديثات الأجهزة الأخرى والصلاحيات اللحظية
     Sync.setListeners({
       onStatusChange: function (st) {
         const pill = $("syncStatusPill");
@@ -1653,6 +2187,18 @@
         $("inpWorkbookTitle").value = ui.workbook.workbookTitle || "سجل الحضور والنبطشيات والسهر";
         renderAll(false);
         showToast("🔄 تمت مزامنة تحديثات جديدة من (" + fromDevice + ")", "info");
+      },
+      onPermissionsChange: function (info) {
+        const sess = Sync.getSession();
+        if (!sess) return;
+        if (!Sync.isAdminUser(sess.username) && info && info.permissions && !info.permissions.active) {
+          Sync.logout();
+          $("workspaceScreen").classList.add("hidden");
+          $("authScreen").classList.remove("hidden");
+          showAuthAlert("تم إيقاف صلاحية دخول هذا الحساب من قِبل المسؤول (admin).", "error");
+          return;
+        }
+        renderAll(false);
       }
     });
   }
