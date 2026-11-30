@@ -104,6 +104,7 @@
 
       <div class="topbar-left">
         <button type="button" id="btnToggleMobileTools" class="top-btn mobile-only-btn" aria-expanded="false" title="إظهار أو إخفاء شريط الأدوات">🛠️ الأدوات</button>
+        <button type="button" id="btnOpenAdminModal" class="top-btn admin-panel-btn hidden" title="لوحة تحكم المسؤول في صلاحيات المستخدمين وقفل ملفات الإكسيل">🛡️<span class="hide-on-mobile"> صلاحيات اليوزرات</span></button>
         <button type="button" id="btnSyncNow" class="top-btn" title="حفظ ومزامنة الآن (Ctrl+S)">🔄<span class="hide-on-mobile"> مزامنة الآن</span></button>
         <button type="button" id="btnOpenCloudModal" class="top-btn" title="ربط الأجهزة السحابي">☁️<span class="hide-on-mobile"> ربط الأجهزة</span></button>
         <div id="lblCurrentUser" class="user-chip hide-on-mobile">👤 مستخدم</div>
@@ -133,7 +134,7 @@
 
       <div class="ribbon-group">
         <button type="button" id="btnBoldCell" class="rb-btn" title="خط عريض"><strong>B</strong></button>
-        <label class="rb-btn" title="لون خلفية الخلية" style="cursor:pointer;">
+        <label id="lblCellBgBtn" class="rb-btn" title="لون خلفية الخلية" style="cursor:pointer;">
           🎨 لون <input type="color" id="inpCellBg" value="#fef9c3" style="width:18px;height:18px;border:none;background:none;cursor:pointer;" />
         </label>
         <button type="button" id="btnClearFormat" class="rb-btn" title="مسح التنسيق اللوني">مسح تنسيق</button>
@@ -145,10 +146,10 @@
       </div>
 
       <div class="ribbon-group">
-        <button type="button" id="btnExportExcel" class="rb-btn primary-tint">📥 تصدير Excel (.xls)</button>
+        <button type="button" id="btnExportExcel" class="rb-btn primary-tint" title="تصدير ملف Excel (.xlsx) مقفل ومحمي عن التعديل">📥 تصدير Excel (.xlsx) 🔒</button>
         <button type="button" id="btnExportCsv" class="rb-btn">CSV</button>
-        <button type="button" id="btnImportCsv" class="rb-btn">📤 استيراد</button>
-        <input type="file" id="fileImportCsv" accept=".csv,.txt" class="hidden" />
+        <button type="button" id="btnImportCsv" class="rb-btn" title="استيراد بيانات من ملفات Excel (.xlsx / .xls) أو CSV">📤 استيراد Excel / CSV</button>
+        <input type="file" id="fileImportCsv" accept=".xlsx,.xls,.csv,.tsv,.txt,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.ms-excel,text/csv" class="hidden" />
         <button type="button" id="btnPrintSheet" class="rb-btn">🖨 طباعة رسمية</button>
       </div>
     </section>
@@ -435,11 +436,112 @@ function jsonResponse(o) { return ContentService.createTextOutput(JSON.stringify
     </div>
   </div>
 
+  <!-- ========================================================================
+       5. لوحة تحكم المسؤول (لكل مستخدم يبدأ اسمه بـ admin) — صلاحيات المستخدمين وقفل التصدير
+       ======================================================================== -->
+  <div id="adminModal" class="modal-backdrop hidden">
+    <div class="modal-card admin-modal-card">
+      <div class="modal-header">
+        <h3>🛡️ لوحة تحكم صلاحيات المستخدمين وقفل الإكسيل</h3>
+        <button type="button" id="btnCloseAdminModal" class="modal-close">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="admin-quick-add">
+          <div class="admin-section-title">➕ إضافة يوزر جديد أو تخصيص مستخدم</div>
+          <div class="admin-add-row">
+            <input type="text" id="inpAdminNewUser" class="form-control ltr-input" placeholder="Username (مثال: ahmed_hr)" />
+            <input type="text" id="inpAdminNewName" class="form-control" placeholder="الاسم الظاهر (اختياري)" />
+            <input type="password" id="inpAdminNewPass" class="form-control ltr-input" placeholder="كلمة سر لإنشاء الحساب (اختياري)" />
+            <button type="button" id="btnAdminAddUser" class="rb-btn primary-tint">+ إضافة</button>
+          </div>
+        </div>
+
+        <div class="admin-section-block">
+          <div class="admin-section-title">👥 اختر المستخدم لتحديد ماذا يفعل:</div>
+          <div id="adminUsersChips" class="admin-users-chips"></div>
+        </div>
+
+        <div id="adminPermEditorBox" class="admin-perm-box">
+          <div class="admin-perm-header">
+            <strong id="lblAdminTargetTitle">⚙️ الصلاحيات الافتراضية لأي مستخدم جديد</strong>
+            <button type="button" id="btnAdminDeleteUser" class="rb-btn hidden" style="color:#b91c1c;font-size:11.5px;padding:3px 8px;">🗑 حذف اليوزر</button>
+          </div>
+
+          <div id="adminTargetAdminBadge" class="auth-alert info hidden" style="margin:8px 0 0 0;">
+            🛡️ <strong>حساب مسؤول تلقائي:</strong> أي مستخدم يبدأ اسمه بـ <code>admin</code> يمتلك كافة الصلاحيات ولوحة التحكم تلقائياً.
+          </div>
+
+          <div id="adminPermControlsWrap">
+            <div class="admin-presets-bar">
+              <span class="ribbon-label">قالب سريع:</span>
+              <button type="button" class="stamp-btn preset-pill" data-preset="viewer">👁️ مشاهد فقط</button>
+              <button type="button" class="stamp-btn preset-pill" data-preset="attendance">📝 حضور ونبطشيات فقط</button>
+              <button type="button" class="stamp-btn preset-pill" data-preset="hr">👥 حضور وموظفين (بدون ماليات)</button>
+              <button type="button" class="stamp-btn preset-pill" data-preset="full">✅ كامل الصلاحيات</button>
+              <button type="button" class="stamp-btn preset-pill" data-preset="blocked" style="color:#b91c1c;background:#fef2f2;">🚫 إيقاف الحساب</button>
+            </div>
+
+            <div class="admin-perms-grid">
+              <label class="perm-check-card">
+                <input type="checkbox" id="chkPermActive" checked />
+                <span><strong>تفعيل الحساب</strong><small>السماح بتسجيل الدخول للنظام</small></span>
+              </label>
+              <label class="perm-check-card">
+                <input type="checkbox" id="chkPermEditAtt" checked />
+                <span><strong>تسجيل الحضور والأيام</strong><small>تعديل أيام الشهر (1-31) والأختام</small></span>
+              </label>
+              <label class="perm-check-card">
+                <input type="checkbox" id="chkPermEditEmp" checked />
+                <span><strong>بيانات الموظفين</strong><small>إضافة/حذف صفوف والاسم والرقم القومي</small></span>
+              </label>
+              <label class="perm-check-card">
+                <input type="checkbox" id="chkPermViewFin" checked />
+                <span><strong>عرض الماليات</strong><small>رؤية أعمدة الفئات والمستحقات والصافي</small></span>
+              </label>
+              <label class="perm-check-card">
+                <input type="checkbox" id="chkPermEditFin" checked />
+                <span><strong>تعديل الأسعار والمكافآت</strong><small>تغيير الفئات والمكافآت والخصومات</small></span>
+              </label>
+              <label class="perm-check-card">
+                <input type="checkbox" id="chkPermManageSheets" checked />
+                <span><strong>إدارة الأوراق والشهور</strong><small>إضافة/حذف أوراق وتغيير الشهر والترحيل</small></span>
+              </label>
+              <label class="perm-check-card">
+                <input type="checkbox" id="chkPermImport" checked />
+                <span><strong>استيراد ملفات Excel/CSV</strong><small>استيراد البيانات من ملفات خارجية</small></span>
+              </label>
+              <label class="perm-check-card">
+                <input type="checkbox" id="chkPermExport" checked />
+                <span><strong>التصدير والطباعة</strong><small>تصدير Excel / CSV والطباعة الرسمية</small></span>
+              </label>
+            </div>
+          </div>
+        </div>
+
+        <div class="admin-export-lock-box">
+          <div class="admin-section-title">🔒 قفل ملفات Excel المصدّرة عن التعديل</div>
+          <label style="display:flex;align-items:center;gap:8px;cursor:pointer;margin-bottom:8px;">
+            <input type="checkbox" id="chkLockExcelExport" checked />
+            <span>قفل وحماية جميع خلايا ملفات Excel (<code>.xlsx</code>) المصدّرة تلقائياً لمنع التعديل عليها</span>
+          </label>
+          <div class="admin-lock-pwd-row">
+            <label for="inpExcelLockPassword">كلمة سر فك حماية الورقة داخل برنامج Excel (للمسؤول فقط):</label>
+            <input type="text" id="inpExcelLockPassword" class="form-control ltr-input" value="Admin@2026" placeholder="Admin@2026" />
+          </div>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" id="btnSaveAdminSettings" class="btn-primary-auth" style="width:auto;padding:9px 24px;margin:0;">💾 حفظ وتطبيق الصلاحيات</button>
+      </div>
+    </div>
+  </div>
+
   <!-- حاوية الإشعارات السريعة -->
   <div id="toastContainer" class="toast-container"></div>
 
   <!-- ملفات JavaScript النقية (تعمل مباشرة محلياً وعبر الويب بدون أي مكتبات خارجية معقدة) -->
   <script src="js/config.js"></script>
+  <script src="js/excel-io.js"></script>
   <script src="js/spreadsheet.js"></script>
   <script src="js/sync.js"></script>
   <script src="js/app.js"></script>

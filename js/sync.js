@@ -15,7 +15,9 @@
     SESSION: "fin_sys_session_v1",
     LOCAL_USERS: "fin_sys_local_users_v1",
     DEVICE_ID: "fin_sys_device_id_v1",
-    WB_PREFIX: "fin_sys_wb_v1_"
+    WB_PREFIX: "fin_sys_wb_v1_",
+    ACL_CACHE: "fin_sys_acl_v1",
+    ACL_CLOUD_META: "fin_sys_acl_cloud_meta_v1"
   };
 
   /**
@@ -129,10 +131,12 @@
     queuedSave: null,
     isSaving: false,
     isPolling: false,
+    isAclSyncing: false,
     pollTimer: null,
     saveTimer: null,
     onStatusChange: null,
-    onRemoteWorkbook: null
+    onRemoteWorkbook: null,
+    onPermissionsChange: null
   };
 
   function getScriptUrl() {
@@ -218,6 +222,450 @@
     }
   }
 
+  // ==========================================================================
+  // نظام صلاحيات المستخدمين ولوحة تحكم المسؤول (كل مستخدم يبدأ اسمه بـ admin)
+  // ==========================================================================
+  const ACL_SYS_USER = "__sys_acl_v1__";
+  const ACL_SYS_PASS_HASH = sha256Hex(ACL_SYS_USER + "::FIN_SYS_ACL_V1_SECRET");
+
+  const FULL_PERMISSIONS = {
+    active: true,
+    editAttendance: true,
+    editEmployees: true,
+    viewFinancials: true,
+    editFinancials: true,
+    manageSheets: true,
+    importData: true,
+    exportPrint: true
+  };
+
+  function isAdminUser(username) {
+    const u = String(username || "").trim().toLowerCase();
+    return Boolean(u && u !== ACL_SYS_USER && u.indexOf("admin") === 0);
+  }
+
+  function isCurrentUserAdmin() {
+    return Boolean(state.session && isAdminUser(state.session.username));
+  }
+
+  function normalizePermissions(raw, fallback) {
+    const fb = fallback || FULL_PERMISSIONS;
+    const src = raw && typeof raw === "object" ? raw : {};
+    const out = {
+      active: src.active !== undefined ? Boolean(src.active) : Boolean(fb.active !== false),
+      editAttendance: src.editAttendance !== undefined ? Boolean(src.editAttendance) : Boolean(fb.editAttendance !== false),
+      editEmployees: src.editEmployees !== undefined ? Boolean(src.editEmployees) : Boolean(fb.editEmployees !== false),
+      viewFinancials: src.viewFinancials !== undefined ? Boolean(src.viewFinancials) : Boolean(fb.viewFinancials !== false),
+      editFinancials: src.editFinancials !== undefined ? Boolean(src.editFinancials) : Boolean(fb.editFinancials !== false),
+      manageSheets: src.manageSheets !== undefined ? Boolean(src.manageSheets) : Boolean(fb.manageSheets !== false),
+      importData: src.importData !== undefined ? Boolean(src.importData) : Boolean(fb.importData !== false),
+      exportPrint: src.exportPrint !== undefined ? Boolean(src.exportPrint) : Boolean(fb.exportPrint !== false)
+    };
+    if (!out.viewFinancials) {
+      out.editFinancials = false;
+    }
+    return out;
+  }
+
+  function createDefaultAcl() {
+    return {
+      version: 1,
+      updatedAt: new Date().toISOString(),
+      defaultPermissions: Object.assign({}, FULL_PERMISSIONS),
+      exportSettings: {
+        lockExcel: true,
+        lockPassword: "Admin@2026"
+      },
+      users: {}
+    };
+  }
+
+  function sanitizeAclObject(raw) {
+    const base = createDefaultAcl();
+    if (!raw || typeof raw !== "object") return base;
+    base.updatedAt = String(raw.updatedAt || base.updatedAt);
+    base.defaultPermissions = normalizePermissions(raw.defaultPermissions, FULL_PERMISSIONS);
+    if (raw.exportSettings && typeof raw.exportSettings === "object") {
+      base.exportSettings = {
+        lockExcel: raw.exportSettings.lockExcel !== false,
+        lockPassword: String(raw.exportSettings.lockPassword !== undefined ? raw.exportSettings.lockPassword : "Admin@2026")
+      };
+    }
+    if (raw.users && typeof raw.users === "object") {
+      Object.keys(raw.users).forEach(function (k) {
+        const u = String(k || "").trim().toLowerCase();
+        if (!u || u === ACL_SYS_USER) return;
+        const item = raw.users[k] || {};
+        base.users[u] = {
+          username: u,
+          displayName: String(item.displayName || u),
+          updatedAt: String(item.updatedAt || ""),
+          permissions: isAdminUser(u)
+            ? Object.assign({}, FULL_PERMISSIONS)
+            : normalizePermissions(item.permissions, base.defaultPermissions)
+        };
+      });
+    }
+    return base;
+  }
+
+  function getAclConfig() {
+    const raw = localStorage.getItem(STORAGE_KEYS.ACL_CACHE);
+    if (!raw) return createDefaultAcl();
+    try {
+      return sanitizeAclObject(JSON.parse(raw));
+    } catch (_) {
+      return createDefaultAcl();
+    }
+  }
+
+  function saveLocalAcl(aclObj) {
+    const clean = sanitizeAclObject(aclObj);
+    localStorage.setItem(STORAGE_KEYS.ACL_CACHE, JSON.stringify(clean));
+    return clean;
+  }
+
+  function loadAclCloudMeta() {
+    try {
+      return JSON.parse(localStorage.getItem(STORAGE_KEYS.ACL_CLOUD_META) || "null") || { token: "", revision: 0 };
+    } catch (_) {
+      return { token: "", revision: 0 };
+    }
+  }
+
+  function saveAclCloudMeta(meta) {
+    localStorage.setItem(STORAGE_KEYS.ACL_CLOUD_META, JSON.stringify({
+      token: String(meta.token || ""),
+      revision: Number(meta.revision || 0)
+    }));
+  }
+
+  function emitPermissionsChange() {
+    if (typeof state.onPermissionsChange === "function") {
+      state.onPermissionsChange({
+        permissions: getEffectivePermissions(),
+        exportSettings: getExportLockSettings(),
+        acl: getAclConfig()
+      });
+    }
+  }
+
+  async function ensureCloudAclSession() {
+    if (!hasCloudConfigured()) return null;
+    const meta = loadAclCloudMeta();
+    if (meta.token) return meta;
+
+    const loginRes = await callCloudApi({
+      action: "login",
+      username: ACL_SYS_USER,
+      passwordHash: ACL_SYS_PASS_HASH,
+      deviceId: getOrCreateDeviceId()
+    });
+
+    if (loginRes && loginRes.ok) {
+      const nextMeta = { token: loginRes.user.token, revision: Number(loginRes.revision || 0) };
+      saveAclCloudMeta(nextMeta);
+      if (loginRes.workbook && typeof loginRes.workbook === "object") {
+        saveLocalAcl(loginRes.workbook);
+      }
+      return nextMeta;
+    }
+
+    const initialAcl = getAclConfig();
+    const regRes = await callCloudApi({
+      action: "register",
+      username: ACL_SYS_USER,
+      displayName: "ACL Registry",
+      passwordHash: ACL_SYS_PASS_HASH,
+      deviceId: getOrCreateDeviceId(),
+      initialWorkbook: initialAcl
+    });
+
+    if (regRes && regRes.ok) {
+      const regMeta = { token: regRes.user.token, revision: Number(regRes.revision || 1) };
+      saveAclCloudMeta(regMeta);
+      return regMeta;
+    }
+
+    // في حال تم إنشاؤه للتو من جهاز آخر في نفس اللحظة، نعيد تسجيل الدخول
+    const retryLogin = await callCloudApi({
+      action: "login",
+      username: ACL_SYS_USER,
+      passwordHash: ACL_SYS_PASS_HASH,
+      deviceId: getOrCreateDeviceId()
+    });
+    if (retryLogin && retryLogin.ok) {
+      const rMeta = { token: retryLogin.user.token, revision: Number(retryLogin.revision || 0) };
+      saveAclCloudMeta(rMeta);
+      if (retryLogin.workbook && typeof retryLogin.workbook === "object") {
+        saveLocalAcl(retryLogin.workbook);
+      }
+      return rMeta;
+    }
+    return null;
+  }
+
+  async function syncCloudAclQuietly(forceLoginFetch) {
+    if (!hasCloudConfigured() || state.isAclSyncing) return getAclConfig();
+    state.isAclSyncing = true;
+    const beforeJson = localStorage.getItem(STORAGE_KEYS.ACL_CACHE) || "";
+    try {
+      let meta = loadAclCloudMeta();
+      if (!meta.token || forceLoginFetch) {
+        saveAclCloudMeta({ token: "", revision: 0 });
+        meta = await ensureCloudAclSession();
+      } else {
+        const pollRes = await callCloudApi({
+          action: "poll",
+          username: ACL_SYS_USER,
+          token: meta.token,
+          clientRevision: meta.revision || 0
+        });
+        if (!pollRes.ok) {
+          saveAclCloudMeta({ token: "", revision: 0 });
+          meta = await ensureCloudAclSession();
+        } else if (pollRes.hasUpdate && pollRes.workbook) {
+          saveAclCloudMeta({ token: meta.token, revision: Number(pollRes.revision || meta.revision) });
+          saveLocalAcl(pollRes.workbook);
+        }
+      }
+      const afterJson = localStorage.getItem(STORAGE_KEYS.ACL_CACHE) || "";
+      if (beforeJson !== afterJson) {
+        emitPermissionsChange();
+      }
+    } catch (_) {
+      // تجاهل الأخطاء المؤقتة للشبكة والاعتماد على النسخة المحفوظة محلياً
+    } finally {
+      state.isAclSyncing = false;
+    }
+    return getAclConfig();
+  }
+
+  async function pushAclToCloud(aclObj) {
+    const clean = saveLocalAcl(aclObj);
+    if (!hasCloudConfigured()) return clean;
+    let meta = await ensureCloudAclSession();
+    if (!meta || !meta.token) throw new Error("تعذر الوصول لسجل الصلاحيات السحابي.");
+    let saveRes = await callCloudApi({
+      action: "save",
+      username: ACL_SYS_USER,
+      token: meta.token,
+      deviceId: getOrCreateDeviceId(),
+      workbook: clean,
+      readableSummary: null
+    });
+    if (!saveRes.ok) {
+      saveAclCloudMeta({ token: "", revision: 0 });
+      meta = await ensureCloudAclSession();
+      if (meta && meta.token) {
+        saveRes = await callCloudApi({
+          action: "save",
+          username: ACL_SYS_USER,
+          token: meta.token,
+          deviceId: getOrCreateDeviceId(),
+          workbook: clean,
+          readableSummary: null
+        });
+      }
+    }
+    if (saveRes && saveRes.ok) {
+      saveAclCloudMeta({ token: meta.token, revision: Number(saveRes.revision || (meta.revision + 1)) });
+    }
+    return clean;
+  }
+
+  async function recordUserInAclDirectory(usernameRaw, displayNameRaw) {
+    const u = String(usernameRaw || "").trim().toLowerCase();
+    if (!u || u === ACL_SYS_USER) return;
+    const acl = getAclConfig();
+    const existing = acl.users[u];
+    const dName = String(displayNameRaw || (existing && existing.displayName) || u).trim();
+    if (!existing) {
+      acl.users[u] = {
+        username: u,
+        displayName: dName,
+        updatedAt: new Date().toISOString(),
+        permissions: isAdminUser(u)
+          ? Object.assign({}, FULL_PERMISSIONS)
+          : normalizePermissions(null, acl.defaultPermissions)
+      };
+      acl.updatedAt = new Date().toISOString();
+      await pushAclToCloud(acl).catch(function () {});
+    } else if (dName && existing.displayName !== dName) {
+      existing.displayName = dName;
+      saveLocalAcl(acl);
+    }
+  }
+
+  function getEffectivePermissions(usernameOpt) {
+    const targetUser = String(usernameOpt !== undefined ? usernameOpt : ((state.session && state.session.username) || "")).trim().toLowerCase();
+    if (!targetUser || isAdminUser(targetUser)) {
+      return Object.assign({}, FULL_PERMISSIONS, { isAdmin: Boolean(targetUser && isAdminUser(targetUser)) });
+    }
+    const acl = getAclConfig();
+    const entry = acl.users && acl.users[targetUser];
+    const perms = entry && entry.permissions
+      ? normalizePermissions(entry.permissions, acl.defaultPermissions)
+      : normalizePermissions(acl.defaultPermissions, FULL_PERMISSIONS);
+    return Object.assign({}, perms, { isAdmin: false });
+  }
+
+  function getExportLockSettings() {
+    const acl = getAclConfig();
+    return {
+      lockExcel: acl.exportSettings ? acl.exportSettings.lockExcel !== false : true,
+      lockPassword: (acl.exportSettings && acl.exportSettings.lockPassword !== undefined)
+        ? String(acl.exportSettings.lockPassword)
+        : "Admin@2026"
+    };
+  }
+
+  function getManagedUsersList() {
+    const acl = getAclConfig();
+    const localUsers = JSON.parse(localStorage.getItem(STORAGE_KEYS.LOCAL_USERS) || "{}");
+    const map = {};
+
+    Object.keys(localUsers).forEach(function (k) {
+      const u = String(k || "").trim().toLowerCase();
+      if (!u || u === ACL_SYS_USER) return;
+      map[u] = {
+        username: u,
+        displayName: String((localUsers[k] && localUsers[k].displayName) || u),
+        isAdmin: isAdminUser(u),
+        permissions: getEffectivePermissions(u)
+      };
+    });
+
+    Object.keys(acl.users || {}).forEach(function (k) {
+      const u = String(k || "").trim().toLowerCase();
+      if (!u || u === ACL_SYS_USER) return;
+      const item = acl.users[k];
+      map[u] = {
+        username: u,
+        displayName: String((item && item.displayName) || (map[u] && map[u].displayName) || u),
+        isAdmin: isAdminUser(u),
+        permissions: getEffectivePermissions(u)
+      };
+    });
+
+    if (state.session && state.session.username && state.session.username !== ACL_SYS_USER) {
+      const cu = state.session.username.toLowerCase();
+      if (!map[cu]) {
+        map[cu] = {
+          username: cu,
+          displayName: state.session.displayName || cu,
+          isAdmin: isAdminUser(cu),
+          permissions: getEffectivePermissions(cu)
+        };
+      }
+    }
+
+    return Object.keys(map).sort().map(function (u) { return map[u]; });
+  }
+
+  async function saveAdminAclSettings(settingsPayload) {
+    if (!isCurrentUserAdmin()) {
+      throw new Error("لوحة التحكم في الصلاحيات متاحة فقط للمستخدمين الذين يبدأ اسمهم بـ admin.");
+    }
+    const acl = getAclConfig();
+    if (settingsPayload.defaultPermissions) {
+      acl.defaultPermissions = normalizePermissions(settingsPayload.defaultPermissions, FULL_PERMISSIONS);
+    }
+    if (settingsPayload.exportSettings) {
+      acl.exportSettings = {
+        lockExcel: settingsPayload.exportSettings.lockExcel !== false,
+        lockPassword: String(settingsPayload.exportSettings.lockPassword !== undefined ? settingsPayload.exportSettings.lockPassword : "Admin@2026")
+      };
+    }
+    if (settingsPayload.users && typeof settingsPayload.users === "object") {
+      Object.keys(settingsPayload.users).forEach(function (uRaw) {
+        const u = String(uRaw || "").trim().toLowerCase();
+        if (!u || u === ACL_SYS_USER) return;
+        const incoming = settingsPayload.users[uRaw];
+        const prev = acl.users[u] || { username: u, displayName: u };
+        acl.users[u] = {
+          username: u,
+          displayName: String(incoming.displayName || prev.displayName || u),
+          updatedAt: new Date().toISOString(),
+          permissions: isAdminUser(u)
+            ? Object.assign({}, FULL_PERMISSIONS)
+            : normalizePermissions(incoming.permissions, acl.defaultPermissions)
+        };
+      });
+    }
+    acl.updatedAt = new Date().toISOString();
+    const saved = await pushAclToCloud(acl);
+    emitPermissionsChange();
+    return saved;
+  }
+
+  async function adminUpsertUserAccount(opts) {
+    if (!isCurrentUserAdmin()) {
+      throw new Error("هذه العملية متاحة فقط للمسؤول (admin).");
+    }
+    const u = String((opts && opts.username) || "").trim().toLowerCase();
+    const displayName = String((opts && opts.displayName) || u).trim();
+    const password = String((opts && opts.password) || "");
+    if (u.length < 3) throw new Error("اسم المستخدم يجب ألا يقل عن 3 أحرف.");
+    if (u === ACL_SYS_USER) throw new Error("اسم المستخدم هذا محجوز للنظام.");
+
+    let createdAccount = false;
+    if (password !== "") {
+      if (password.length < 4) throw new Error("كلمة المرور يجب ألا تقل عن 4 أحرف أو أرقام.");
+      const pwdHash = sha256Hex(u + "::" + password);
+      const localUsers = JSON.parse(localStorage.getItem(STORAGE_KEYS.LOCAL_USERS) || "{}");
+      localUsers[u] = { username: u, displayName: displayName, passwordHash: pwdHash };
+      localStorage.setItem(STORAGE_KEYS.LOCAL_USERS, JSON.stringify(localUsers));
+
+      if (hasCloudConfigured()) {
+        const regRes = await callCloudApi({
+          action: "register",
+          username: u,
+          displayName: displayName,
+          passwordHash: pwdHash,
+          deviceId: getOrCreateDeviceId(),
+          initialWorkbook: window.SpreadsheetEngine.createDefaultWorkbook()
+        });
+        if (regRes && regRes.ok) {
+          createdAccount = true;
+        }
+      } else {
+        createdAccount = true;
+      }
+    }
+
+    const acl = getAclConfig();
+    const basePerms = opts.permissions || (acl.users[u] && acl.users[u].permissions) || acl.defaultPermissions;
+    acl.users[u] = {
+      username: u,
+      displayName: displayName,
+      updatedAt: new Date().toISOString(),
+      permissions: isAdminUser(u)
+        ? Object.assign({}, FULL_PERMISSIONS)
+        : normalizePermissions(basePerms, acl.defaultPermissions)
+    };
+    acl.updatedAt = new Date().toISOString();
+    await pushAclToCloud(acl);
+    emitPermissionsChange();
+    return { username: u, createdAccount: createdAccount, isAdmin: isAdminUser(u) };
+  }
+
+  async function adminRemoveUserFromAcl(usernameRaw) {
+    if (!isCurrentUserAdmin()) {
+      throw new Error("هذه العملية متاحة فقط للمسؤول (admin).");
+    }
+    const u = String(usernameRaw || "").trim().toLowerCase();
+    if (!u || u === ACL_SYS_USER) return;
+    const acl = getAclConfig();
+    delete acl.users[u];
+    const localUsers = JSON.parse(localStorage.getItem(STORAGE_KEYS.LOCAL_USERS) || "{}");
+    delete localUsers[u];
+    localStorage.setItem(STORAGE_KEYS.LOCAL_USERS, JSON.stringify(localUsers));
+    acl.updatedAt = new Date().toISOString();
+    await pushAclToCloud(acl);
+    emitPermissionsChange();
+  }
+
   /**
    * إنشاء حساب مستخدم جديد (سحابياً إذا كان مربوطاً بـ Google Sheets، أو محلياً قابلاً للترقية السحابية لاحقاً)
    */
@@ -227,12 +675,18 @@
     const password = String(passwordRaw || "");
 
     if (username.length < 3) throw new Error("اسم المستخدم يجب ألا يقل عن 3 أحرف.");
+    if (username === ACL_SYS_USER) throw new Error("اسم المستخدم غير متاح.");
     if (password.length < 4) throw new Error("كلمة المرور يجب ألا تقل عن 4 أحرف أو أرقام.");
 
     const passwordHash = sha256Hex(username + "::" + password);
     const initialWb = window.SpreadsheetEngine.createDefaultWorkbook();
 
     if (hasCloudConfigured()) {
+      await syncCloudAclQuietly(true);
+      if (!isAdminUser(username) && !getEffectivePermissions(username).active) {
+        throw new Error("تم إيقاف صلاحية هذا المستخدم من قِبل المسؤول (admin).");
+      }
+
       const res = await callCloudApi({
         action: "register",
         username: username,
@@ -255,6 +709,7 @@
       state.dirty = false;
       localStorage.setItem(STORAGE_KEYS.SESSION, JSON.stringify(session));
       saveLocalMirror(username, initialWb, state.revision, false);
+      recordUserInAclDirectory(username, session.displayName).catch(function () {});
       startBackgroundSync();
       emitStatus("synced", "متصل ومتزامن سحابياً");
       return { session: session, workbook: initialWb };
@@ -265,6 +720,9 @@
     if (localUsers[username]) {
       throw new Error("اسم المستخدم موجود بالفعل محلياً، سجل الدخول مباشرة.");
     }
+    if (!isAdminUser(username) && !getEffectivePermissions(username).active) {
+      throw new Error("تم إيقاف صلاحية هذا المستخدم من قِبل المسؤول (admin).");
+    }
     localUsers[username] = { username: username, displayName: displayName, passwordHash: passwordHash };
     localStorage.setItem(STORAGE_KEYS.LOCAL_USERS, JSON.stringify(localUsers));
 
@@ -274,6 +732,7 @@
     state.dirty = true;
     localStorage.setItem(STORAGE_KEYS.SESSION, JSON.stringify(session));
     saveLocalMirror(username, initialWb, 1, true);
+    recordUserInAclDirectory(username, displayName).catch(function () {});
     emitStatus("local", "وضع محلي (اضغط لربط Google Sheets)");
     return { session: session, workbook: initialWb };
   }
@@ -285,10 +744,16 @@
     const username = String(usernameRaw || "").trim().toLowerCase();
     const password = String(passwordRaw || "");
     if (!username || !password) throw new Error("يرجى إدخال اسم المستخدم وكلمة المرور.");
+    if (username === ACL_SYS_USER) throw new Error("اسم المستخدم غير مسموح.");
 
     const passwordHash = sha256Hex(username + "::" + password);
 
     if (hasCloudConfigured()) {
+      await syncCloudAclQuietly(true);
+      if (!isAdminUser(username) && !getEffectivePermissions(username).active) {
+        throw new Error("عفواً، تم إيقاف صلاحية دخول هذا الحساب من قِبل المسؤول (admin).");
+      }
+
       const res = await callCloudApi({
         action: "login",
         username: username,
@@ -310,6 +775,7 @@
       state.dirty = false;
       localStorage.setItem(STORAGE_KEYS.SESSION, JSON.stringify(session));
       saveLocalMirror(username, wb, state.revision, false);
+      recordUserInAclDirectory(username, session.displayName).catch(function () {});
       startBackgroundSync();
       emitStatus("synced", "متزامن سحابياً عبر الأجهزة");
       return { session: session, workbook: wb };
@@ -320,6 +786,9 @@
     const u = localUsers[username];
     if (!u) throw new Error("الحساب غير موجود محلياً. أنشئ حساباً جديداً للدخول أولاً.");
     if (u.passwordHash !== passwordHash) throw new Error("كلمة المرور غير صحيحة.");
+    if (!isAdminUser(username) && !getEffectivePermissions(username).active) {
+      throw new Error("عفواً، تم إيقاف صلاحية دخول هذا الحساب من قِبل المسؤول (admin).");
+    }
 
     const mirror = loadLocalMirror(username);
     const wb = (mirror && mirror.workbook) ? mirror.workbook : window.SpreadsheetEngine.createDefaultWorkbook();
@@ -328,6 +797,7 @@
     state.revision = mirror ? Number(mirror.revision || 1) : 1;
     state.dirty = true;
     localStorage.setItem(STORAGE_KEYS.SESSION, JSON.stringify(session));
+    recordUserInAclDirectory(username, session.displayName).catch(function () {});
     emitStatus("local", "وضع محلي (اضغط لربط Google Sheets)");
     return { session: session, workbook: wb };
   }
@@ -340,7 +810,11 @@
     if (!raw) return null;
     try {
       const savedSession = JSON.parse(raw);
-      if (!savedSession || !savedSession.username) return null;
+      if (!savedSession || !savedSession.username || savedSession.username === ACL_SYS_USER) return null;
+      if (!isAdminUser(savedSession.username) && !getEffectivePermissions(savedSession.username).active) {
+        localStorage.removeItem(STORAGE_KEYS.SESSION);
+        return null;
+      }
       state.session = savedSession;
       const mirror = loadLocalMirror(savedSession.username);
       const localWb = (mirror && mirror.workbook) ? mirror.workbook : window.SpreadsheetEngine.createDefaultWorkbook();
@@ -352,6 +826,13 @@
         emitStatus("syncing", "جاري فحص التحديثات السحابية...");
         // فحص صامت في الخلفية فور الفتح
         setTimeout(function () {
+          syncCloudAclQuietly(false)
+            .then(function () {
+              if (state.session) {
+                recordUserInAclDirectory(state.session.username, state.session.displayName).catch(function () {});
+              }
+            })
+            .catch(function () {});
           if (state.session && state.session.mode === "local") {
             bridgeLocalAccountToCloud(localWb).catch(function () {});
           } else {
@@ -359,6 +840,7 @@
           }
         }, 150);
       } else {
+        recordUserInAclDirectory(savedSession.username, savedSession.displayName).catch(function () {});
         emitStatus("local", "وضع محلي (اضغط لربط Google Sheets)");
       }
 
@@ -507,6 +989,7 @@
 
   async function pollRemoteNow() {
     if (!state.session || !hasCloudConfigured()) return false;
+    syncCloudAclQuietly(false).catch(function () {});
     if (state.session.mode === "local" || state.isSaving || state.isPolling) return false;
 
     // إذا كان هناك تعديلات محلية لم تُرفع بعد، ارفعها أولاً بدلاً من الكتابة فوقها
@@ -606,6 +1089,10 @@
   });
 
   window.addEventListener("storage", function (ev) {
+    if (ev.key === STORAGE_KEYS.ACL_CACHE) {
+      emitPermissionsChange();
+      return;
+    }
     if (!state.session) return;
     const expectedKey = STORAGE_KEYS.WB_PREFIX + state.session.username;
     if (ev.key === expectedKey && ev.newValue) {
@@ -629,6 +1116,16 @@
     setScriptUrl: setScriptUrl,
     hasCloudConfigured: hasCloudConfigured,
     getDeviceId: getOrCreateDeviceId,
+    isAdminUser: isAdminUser,
+    isCurrentUserAdmin: isCurrentUserAdmin,
+    getAclConfig: getAclConfig,
+    getEffectivePermissions: getEffectivePermissions,
+    getExportLockSettings: getExportLockSettings,
+    getManagedUsersList: getManagedUsersList,
+    syncCloudAclQuietly: syncCloudAclQuietly,
+    saveAdminAclSettings: saveAdminAclSettings,
+    adminUpsertUserAccount: adminUpsertUserAccount,
+    adminRemoveUserFromAcl: adminRemoveUserFromAcl,
     registerUser: registerUser,
     loginUser: loginUser,
     restoreSession: restoreSession,
@@ -641,6 +1138,7 @@
     setListeners: function (handlers) {
       state.onStatusChange = handlers.onStatusChange || null;
       state.onRemoteWorkbook = handlers.onRemoteWorkbook || null;
+      state.onPermissionsChange = handlers.onPermissionsChange || null;
     },
     getSession: function () {
       return state.session;

@@ -199,6 +199,36 @@
   }
 
   /**
+   * تطبيع الرقم القومي (تحويل الأرقام العربية الهندية إلى إنجليزية وإزالة المسافات والشرطات العارضة)
+   */
+  function normalizeNationalId(rawVal) {
+    if (rawVal === null || rawVal === undefined) return "";
+    let s = String(rawVal).trim();
+    if (!s) return "";
+    // إزالة غلاف التصدير النصي مثل ="295..." أو العلامة المفردة البادئة '295...
+    const eqWrap = s.match(/^="([^"]*)"$/);
+    if (eqWrap) s = eqWrap[1].trim();
+    if (/^'[\d\u0660-\u0669\u06F0-\u06F9]/.test(s)) s = s.slice(1).trim();
+
+    // تحويل الأرقام العربية (٠-٩) والفارسية (۰-۹) إلى (0-9)
+    s = s
+      .replace(/[\u0660-\u0669]/g, function (d) { return String(d.charCodeAt(0) - 0x0660); })
+      .replace(/[\u06F0-\u06F9]/g, function (d) { return String(d.charCodeAt(0) - 0x06F0); });
+
+    // إذا كان المدخل أرقاماً تتخللها مسافات أو شرطات فقط، نزيل الفواصل لتوحيد الـ 14 رقماً
+    if (/^[\d\s\-]+$/.test(s)) {
+      s = s.replace(/[\s\-]+/g, "");
+    }
+    return s;
+  }
+
+  function isValidNationalId(val) {
+    const clean = normalizeNationalId(val);
+    if (!clean) return true;
+    return /^\d{14}$/.test(clean);
+  }
+
+  /**
    * بناء هيكل الأعمدة الديناميكي للورقة الموحدة حسب الشهر والسنة
    */
   function buildUnifiedColumns(sheet) {
@@ -209,6 +239,7 @@
 
     cols.push({ key: "code", title: "الكود", kind: "meta", sticky: "sticky-col-1", editable: true, width: 72 });
     cols.push({ key: "name", title: "اسم الموظف", kind: "meta", sticky: "sticky-col-2", editable: true, width: 185 });
+    cols.push({ key: "national_id", title: "الرقم القومي", kind: "meta", cellClass: "col-national-id", editable: true, width: 145 });
     cols.push({ key: "dept", title: "القسم / الوظيفة", kind: "meta", editable: true, width: 120 });
 
     for (let d = 1; d <= daysCount; d++) {
@@ -235,18 +266,19 @@
     cols.push({ key: "tot_off", title: "العطلة", kind: "calc_count", cellClass: "col-money-calc", editable: false });
 
     // أعمدة الفئات المالية والمستحقات التلقائية
-    cols.push({ key: "rate_att", title: "فئة يوم الحضور", kind: "rate", headerClass: "hdr-fin", cellClass: "col-rate", editable: true });
-    cols.push({ key: "amt_att", title: "مستحق الحضور", kind: "calc_money", headerClass: "hdr-att", cellClass: "col-money-calc", editable: false });
+    const hideFin = Boolean(sheet._hideFinancials);
+    cols.push({ key: "rate_att", title: "فئة يوم الحضور", kind: "rate", headerClass: "hdr-fin", cellClass: "col-rate", editable: true, hidden: hideFin });
+    cols.push({ key: "amt_att", title: "مستحق الحضور", kind: "calc_money", headerClass: "hdr-att", cellClass: "col-money-calc", editable: false, hidden: hideFin });
 
-    cols.push({ key: "rate_shift", title: "فئة النبطشية", kind: "rate", headerClass: "hdr-fin", cellClass: "col-rate", editable: true });
-    cols.push({ key: "amt_shift", title: "مستحق النبطشيات", kind: "calc_money", headerClass: "hdr-shift", cellClass: "col-money-calc", editable: false });
+    cols.push({ key: "rate_shift", title: "فئة النبطشية", kind: "rate", headerClass: "hdr-fin", cellClass: "col-rate", editable: true, hidden: hideFin });
+    cols.push({ key: "amt_shift", title: "مستحق النبطشيات", kind: "calc_money", headerClass: "hdr-shift", cellClass: "col-money-calc", editable: false, hidden: hideFin });
 
-    cols.push({ key: "rate_ot", title: "فئة السهر", kind: "rate", headerClass: "hdr-fin", cellClass: "col-rate", editable: true });
-    cols.push({ key: "amt_ot", title: "مستحق السهر", kind: "calc_money", headerClass: "hdr-ot", cellClass: "col-money-calc", editable: false });
+    cols.push({ key: "rate_ot", title: "فئة السهر", kind: "rate", headerClass: "hdr-fin", cellClass: "col-rate", editable: true, hidden: hideFin });
+    cols.push({ key: "amt_ot", title: "مستحق السهر", kind: "calc_money", headerClass: "hdr-ot", cellClass: "col-money-calc", editable: false, hidden: hideFin });
 
-    cols.push({ key: "bonus", title: "مكافآت / إضافي", kind: "rate", headerClass: "hdr-fin", cellClass: "col-rate", editable: true });
-    cols.push({ key: "deduct", title: "خصومات / سلف", kind: "rate", headerClass: "hdr-fin", cellClass: "col-rate", editable: true });
-    cols.push({ key: "net_total", title: "صافي المستحق", kind: "calc_net", headerClass: "hdr-net", cellClass: "col-net-total", editable: false });
+    cols.push({ key: "bonus", title: "مكافآت / إضافي", kind: "rate", headerClass: "hdr-fin", cellClass: "col-rate", editable: true, hidden: hideFin });
+    cols.push({ key: "deduct", title: "خصومات / سلف", kind: "rate", headerClass: "hdr-fin", cellClass: "col-rate", editable: true, hidden: hideFin });
+    cols.push({ key: "net_total", title: "صافي المستحق", kind: "calc_net", headerClass: "hdr-net", cellClass: "col-net-total", editable: false, hidden: hideFin });
     cols.push({ key: "notes", title: "ملاحظات", kind: "notes", editable: true });
 
     return cols;
@@ -460,8 +492,13 @@
         }
       }
 
+      const cleanNid = normalizeNationalId(rowObj.national_id !== undefined ? rowObj.national_id : "");
       computedRowMaps[rIdx].code = rowObj.code || "";
       computedRowMaps[rIdx].name = rowObj.name || "";
+      computedRowMaps[rIdx].national_id = cleanNid;
+      if (cleanNid && !isValidNationalId(cleanNid)) {
+        cellClasses[rIdx].national_id = "nid-warning";
+      }
       computedRowMaps[rIdx].dept = rowObj.dept || "";
       computedRowMaps[rIdx].tot_att = round2(totAtt);
       computedRowMaps[rIdx].tot_shift = round2(totShift);
@@ -623,6 +660,7 @@
         return {
           code: emp.code || "",
           name: emp.name || "",
+          national_id: emp.national_id !== undefined ? normalizeNationalId(emp.national_id) : "",
           dept: emp.dept || "",
           rate_att: emp.rate_att !== undefined ? emp.rate_att : "",
           rate_shift: emp.rate_shift !== undefined ? emp.rate_shift : "",
@@ -634,20 +672,20 @@
       });
     } else if (opts.withSampleData) {
       rows = [
-        { code: "101", name: "أحمد محمد عبد الرحمن", dept: "الحسابات", d_1: "ح", d_2: "ح+س2", d_3: "ح+ن", d_4: "ح", d_5: "ن", d_7: "ح", d_8: "ح+س3", rate_att: 150, rate_shift: 250, rate_ot: 50, bonus: 0, deduct: 0, notes: "" },
-        { code: "102", name: "محمود حسن إبراهيم", dept: "التشغيل", d_1: "ح+ن", d_2: "ح", d_3: "ح", d_4: "ح+س2", d_6: "ع", d_7: "ح+ن", d_8: "ح", rate_att: 140, rate_shift: 250, rate_ot: 50, bonus: 100, deduct: 0, notes: "مكافأة التزام" },
-        { code: "103", name: "سارة خالد مصطفى", dept: "الشؤون الإدارية", d_1: "ح", d_2: "ح", d_3: "إ", d_4: "ح+س2", d_7: "ح", d_8: "ح", rate_att: 150, rate_shift: 220, rate_ot: 45, bonus: 0, deduct: 0, notes: "" },
-        { code: "104", name: "كريم طارق السيد", dept: "الأمن والنبطشيات", d_1: "ن", d_2: "ح+س3", d_3: "ن", d_4: "ح", d_5: "ن+س2", d_7: "غ", d_8: "ح+ن", rate_att: 130, rate_shift: 260, rate_ot: 45, bonus: 0, deduct: 50, notes: "" },
-        { code: "105", name: "مصطفى عادل حسين", dept: "الدعم الفني", d_1: "ح", d_2: "ح+ن", d_3: "ح", d_4: "م", d_7: "ح+س4", d_8: "ح", rate_att: 160, rate_shift: 250, rate_ot: 55, bonus: 0, deduct: 0, notes: "" },
-        { code: "106", name: "", dept: "", rate_att: 150, rate_shift: 250, rate_ot: 50 },
-        { code: "107", name: "", dept: "", rate_att: 150, rate_shift: 250, rate_ot: 50 },
-        { code: "108", name: "", dept: "", rate_att: 150, rate_shift: 250, rate_ot: 50 },
-        { code: "109", name: "", dept: "", rate_att: 150, rate_shift: 250, rate_ot: 50 },
-        { code: "110", name: "", dept: "", rate_att: 150, rate_shift: 250, rate_ot: 50 }
+        { code: "101", name: "أحمد محمد عبد الرحمن", national_id: "29005120101234", dept: "الحسابات", d_1: "ح", d_2: "ح+س2", d_3: "ح+ن", d_4: "ح", d_5: "ن", d_7: "ح", d_8: "ح+س3", rate_att: 150, rate_shift: 250, rate_ot: 50, bonus: 0, deduct: 0, notes: "" },
+        { code: "102", name: "محمود حسن إبراهيم", national_id: "29308240202345", dept: "التشغيل", d_1: "ح+ن", d_2: "ح", d_3: "ح", d_4: "ح+س2", d_6: "ع", d_7: "ح+ن", d_8: "ح", rate_att: 140, rate_shift: 250, rate_ot: 50, bonus: 100, deduct: 0, notes: "مكافأة التزام" },
+        { code: "103", name: "سارة خالد مصطفى", national_id: "29611030103456", dept: "الشؤون الإدارية", d_1: "ح", d_2: "ح", d_3: "إ", d_4: "ح+س2", d_7: "ح", d_8: "ح", rate_att: 150, rate_shift: 220, rate_ot: 45, bonus: 0, deduct: 0, notes: "" },
+        { code: "104", name: "كريم طارق السيد", national_id: "29103192704567", dept: "الأمن والنبطشيات", d_1: "ن", d_2: "ح+س3", d_3: "ن", d_4: "ح", d_5: "ن+س2", d_7: "غ", d_8: "ح+ن", rate_att: 130, rate_shift: 260, rate_ot: 45, bonus: 0, deduct: 50, notes: "" },
+        { code: "105", name: "مصطفى عادل حسين", national_id: "29407150105678", dept: "الدعم الفني", d_1: "ح", d_2: "ح+ن", d_3: "ح", d_4: "م", d_7: "ح+س4", d_8: "ح", rate_att: 160, rate_shift: 250, rate_ot: 55, bonus: 0, deduct: 0, notes: "" },
+        { code: "106", name: "", national_id: "", dept: "", rate_att: 150, rate_shift: 250, rate_ot: 50 },
+        { code: "107", name: "", national_id: "", dept: "", rate_att: 150, rate_shift: 250, rate_ot: 50 },
+        { code: "108", name: "", national_id: "", dept: "", rate_att: 150, rate_shift: 250, rate_ot: 50 },
+        { code: "109", name: "", national_id: "", dept: "", rate_att: 150, rate_shift: 250, rate_ot: 50 },
+        { code: "110", name: "", national_id: "", dept: "", rate_att: 150, rate_shift: 250, rate_ot: 50 }
       ];
     } else {
       for (let i = 1; i <= 12; i++) {
-        rows.push({ code: String(100 + i), name: "", dept: "", rate_att: "", rate_shift: "", rate_ot: "" });
+        rows.push({ code: String(100 + i), name: "", national_id: "", dept: "", rate_att: "", rate_shift: "", rate_ot: "" });
       }
     }
 
@@ -700,7 +738,7 @@
   function buildReadableSummaryForCloud(sheet) {
     if (!sheet || sheet.type !== "unified") return null;
     const calc = computeSheetMatrix(sheet);
-    const summaryKeys = ["code", "name", "dept", "tot_att", "tot_shift", "tot_ot", "tot_abs", "tot_leave", "tot_rest", "tot_off", "amt_att", "amt_shift", "amt_ot", "bonus", "deduct", "net_total", "notes"];
+    const summaryKeys = ["code", "name", "national_id", "dept", "tot_att", "tot_shift", "tot_ot", "tot_abs", "tot_leave", "tot_rest", "tot_off", "amt_att", "amt_shift", "amt_ot", "bonus", "deduct", "net_total", "notes"];
     const keyToIdx = {};
     calc.cols.forEach(function (c, i) { keyToIdx[c.key] = i; });
 
@@ -712,7 +750,8 @@
     calc.displayMatrix.forEach(function (rowCells) {
       const nameVal = String(rowCells[keyToIdx.name].display || "").trim();
       const codeVal = String(rowCells[keyToIdx.code].display || "").trim();
-      if (!nameVal && !codeVal) return;
+      const nidVal = String(rowCells[keyToIdx.national_id].display || "").trim();
+      if (!nameVal && !codeVal && !nidVal) return;
       outRows.push(summaryKeys.map(function (k) {
         const v = rowCells[keyToIdx[k]].display;
         return v === undefined || v === null ? "" : v;
@@ -729,9 +768,16 @@
   }
 
   /**
-   * تصدير الورقة الحالية إلى ملف إكسيل حقيقي منسق (.xls SpreadsheetML يدعم العربية والألوان واتجاه RTL بدون إنترنت)
+   * تصدير الورقة الحالية إلى ملف إكسيل حقيقي منسق ومقفل ضد التعديل (.xlsx OpenXML محمي بكلمة مرور)
    */
-  function exportSheetToExcelXML(sheet, orgName) {
+  function exportSheetToExcelXML(sheet, orgName, options) {
+    if (window.ExcelIO && typeof window.ExcelIO.exportProtectedXlsx === "function") {
+      window.ExcelIO.exportProtectedXlsx(sheet, orgName, options);
+      return;
+    }
+
+    const opts = Object.assign({ locked: true }, options || {});
+    const isLockedAttr = opts.locked ? "1" : "0";
     const calc = computeSheetMatrix(sheet);
     const visibleCols = calc.cols.filter(function (c) { return !c.hidden; });
 
@@ -749,16 +795,29 @@
       ' xmlns:ss="urn:schemas-microsoft-com:office:spreadsheet"\n' +
       ' xmlns:x="urn:schemas-microsoft-com:office:excel">\n' +
       '<Styles>\n' +
-      '  <Style ss:ID="Default" ss:Name="Normal"><Alignment ss:Horizontal="Center" ss:Vertical="Center"/><Font ss:FontName="Cairo" ss:Size="11"/></Style>\n' +
-      '  <Style ss:ID="Title"><Alignment ss:Horizontal="Center" ss:Vertical="Center"/><Font ss:FontName="Cairo" ss:Size="14" ss:Bold="1" ss:Color="#FFFFFF"/><Interior ss:Color="#107C41" ss:Pattern="Solid"/></Style>\n' +
-      '  <Style ss:ID="Header"><Alignment ss:Horizontal="Center" ss:Vertical="Center"/><Font ss:FontName="Cairo" ss:Size="11" ss:Bold="1" ss:Color="#0F172A"/><Interior ss:Color="#D1FAE5" ss:Pattern="Solid"/><Borders><Border ss:Position="Bottom" ss:LineStyle="Continuous" ss:Weight="1"/><Border ss:Position="Left" ss:LineStyle="Continuous" ss:Weight="1"/><Border ss:Position="Right" ss:LineStyle="Continuous" ss:Weight="1"/><Border ss:Position="Top" ss:LineStyle="Continuous" ss:Weight="1"/></Borders></Style>\n' +
-      '  <Style ss:ID="Cell"><Alignment ss:Horizontal="Center" ss:Vertical="Center"/><Borders><Border ss:Position="Bottom" ss:LineStyle="Continuous" ss:Weight="1" ss:Color="#CBD5E1"/><Border ss:Position="Left" ss:LineStyle="Continuous" ss:Weight="1" ss:Color="#CBD5E1"/><Border ss:Position="Right" ss:LineStyle="Continuous" ss:Weight="1" ss:Color="#CBD5E1"/><Border ss:Position="Top" ss:LineStyle="Continuous" ss:Weight="1" ss:Color="#CBD5E1"/></Borders></Style>\n' +
-      '  <Style ss:ID="NetCell"><Alignment ss:Horizontal="Center" ss:Vertical="Center"/><Font ss:FontName="Cairo" ss:Size="11" ss:Bold="1" ss:Color="#065F46"/><Interior ss:Color="#DCFCE7" ss:Pattern="Solid"/><Borders><Border ss:Position="Bottom" ss:LineStyle="Continuous" ss:Weight="1"/><Border ss:Position="Left" ss:LineStyle="Continuous" ss:Weight="1"/><Border ss:Position="Right" ss:LineStyle="Continuous" ss:Weight="1"/><Border ss:Position="Top" ss:LineStyle="Continuous" ss:Weight="1"/></Borders></Style>\n' +
-      '  <Style ss:ID="Footer"><Alignment ss:Horizontal="Center" ss:Vertical="Center"/><Font ss:FontName="Cairo" ss:Size="11" ss:Bold="1"/><Interior ss:Color="#E2E8F0" ss:Pattern="Solid"/><Borders><Border ss:Position="Top" ss:LineStyle="Continuous" ss:Weight="2"/></Borders></Style>\n' +
+      '  <Style ss:ID="Default" ss:Name="Normal"><Alignment ss:Horizontal="Center" ss:Vertical="Center"/><Font ss:FontName="Cairo" ss:Size="11"/><Protection ss:Protected="' + isLockedAttr + '"/></Style>\n' +
+      '  <Style ss:ID="Title"><Alignment ss:Horizontal="Center" ss:Vertical="Center"/><Font ss:FontName="Cairo" ss:Size="14" ss:Bold="1" ss:Color="#FFFFFF"/><Interior ss:Color="#107C41" ss:Pattern="Solid"/><Protection ss:Protected="' + isLockedAttr + '"/></Style>\n' +
+      '  <Style ss:ID="Header"><Alignment ss:Horizontal="Center" ss:Vertical="Center"/><Font ss:FontName="Cairo" ss:Size="11" ss:Bold="1" ss:Color="#0F172A"/><Interior ss:Color="#D1FAE5" ss:Pattern="Solid"/><Borders><Border ss:Position="Bottom" ss:LineStyle="Continuous" ss:Weight="1"/><Border ss:Position="Left" ss:LineStyle="Continuous" ss:Weight="1"/><Border ss:Position="Right" ss:LineStyle="Continuous" ss:Weight="1"/><Border ss:Position="Top" ss:LineStyle="Continuous" ss:Weight="1"/></Borders><Protection ss:Protected="' + isLockedAttr + '"/></Style>\n' +
+      '  <Style ss:ID="Cell"><Alignment ss:Horizontal="Center" ss:Vertical="Center"/><Borders><Border ss:Position="Bottom" ss:LineStyle="Continuous" ss:Weight="1" ss:Color="#CBD5E1"/><Border ss:Position="Left" ss:LineStyle="Continuous" ss:Weight="1" ss:Color="#CBD5E1"/><Border ss:Position="Right" ss:LineStyle="Continuous" ss:Weight="1" ss:Color="#CBD5E1"/><Border ss:Position="Top" ss:LineStyle="Continuous" ss:Weight="1" ss:Color="#CBD5E1"/></Borders><Protection ss:Protected="' + isLockedAttr + '"/></Style>\n' +
+      '  <Style ss:ID="NationalIdCell"><NumberFormat ss:Format="@"/><Alignment ss:Horizontal="Center" ss:Vertical="Center"/><Font ss:FontName="Consolas" ss:Size="11"/><Borders><Border ss:Position="Bottom" ss:LineStyle="Continuous" ss:Weight="1" ss:Color="#CBD5E1"/><Border ss:Position="Left" ss:LineStyle="Continuous" ss:Weight="1" ss:Color="#CBD5E1"/><Border ss:Position="Right" ss:LineStyle="Continuous" ss:Weight="1" ss:Color="#CBD5E1"/><Border ss:Position="Top" ss:LineStyle="Continuous" ss:Weight="1" ss:Color="#CBD5E1"/></Borders><Protection ss:Protected="' + isLockedAttr + '"/></Style>\n' +
+      '  <Style ss:ID="NetCell"><Alignment ss:Horizontal="Center" ss:Vertical="Center"/><Font ss:FontName="Cairo" ss:Size="11" ss:Bold="1" ss:Color="#065F46"/><Interior ss:Color="#DCFCE7" ss:Pattern="Solid"/><Borders><Border ss:Position="Bottom" ss:LineStyle="Continuous" ss:Weight="1"/><Border ss:Position="Left" ss:LineStyle="Continuous" ss:Weight="1"/><Border ss:Position="Right" ss:LineStyle="Continuous" ss:Weight="1"/><Border ss:Position="Top" ss:LineStyle="Continuous" ss:Weight="1"/></Borders><Protection ss:Protected="' + isLockedAttr + '"/></Style>\n' +
+      '  <Style ss:ID="Footer"><Alignment ss:Horizontal="Center" ss:Vertical="Center"/><Font ss:FontName="Cairo" ss:Size="11" ss:Bold="1"/><Interior ss:Color="#E2E8F0" ss:Pattern="Solid"/><Borders><Border ss:Position="Top" ss:LineStyle="Continuous" ss:Weight="2"/></Borders><Protection ss:Protected="' + isLockedAttr + '"/></Style>\n' +
       '</Styles>\n';
 
     const safeSheetName = escXml((sheet.title || "ورقة1").slice(0, 28));
-    xml += '<Worksheet ss:Name="' + safeSheetName + '" ss:RightToLeft="1">\n<Table>\n';
+    xml += '<Worksheet ss:Name="' + safeSheetName + '" ss:Protected="' + isLockedAttr + '" ss:RightToLeft="1">\n<Table>\n';
+
+    // ضبط عرض الأعمدة حتى يظهر الرقم القومي (14 رقماً) واسم الموظف كاملين فور الفتح في إكسيل
+    visibleCols.forEach(function (col) {
+      let w = 78;
+      if (col.key === "code") w = 58;
+      else if (col.key === "name") w = 155;
+      else if (col.key === "national_id") w = 130;
+      else if (col.key === "dept") w = 105;
+      else if (col.kind === "day") w = 40;
+      else if (col.key === "net_total" || col.key === "notes") w = 105;
+      xml += '<Column ss:Width="' + w + '"/>\n';
+    });
 
     // عنوان الكشف العلوي
     xml += '<Row ss:Height="28"><Cell ss:MergeAcross="' + (visibleCols.length - 1) + '" ss:StyleID="Title"><Data ss:Type="String">' +
@@ -779,7 +838,7 @@
         if (col.hidden) return;
         const val = rowCells[cIdx].display;
         const isNumber = val !== "" && val !== null && val !== undefined && !isNaN(Number(val)) && col.kind !== "meta" && col.kind !== "day" && col.kind !== "notes";
-        const styleId = col.key === "net_total" ? "NetCell" : "Cell";
+        const styleId = col.key === "net_total" ? "NetCell" : (col.key === "national_id" ? "NationalIdCell" : "Cell");
         const typeAttr = isNumber ? "Number" : "String";
         xml += '<Cell ss:StyleID="' + styleId + '"><Data ss:Type="' + typeAttr + '">' + escXml(val) + '</Data></Cell>';
       });
@@ -798,7 +857,10 @@
       xml += '</Row>\n';
     }
 
-    xml += '</Table>\n<WorksheetOptions xmlns="urn:schemas-microsoft-com:office:excel"><DisplayRightToLeft/></WorksheetOptions>\n</Worksheet>\n</Workbook>';
+    const protectOptsXml = opts.locked
+      ? '<ProtectContents>True</ProtectContents><ProtectObjects>True</ProtectObjects><ProtectScenarios>True</ProtectScenarios>'
+      : '';
+    xml += '</Table>\n<WorksheetOptions xmlns="urn:schemas-microsoft-com:office:excel"><DisplayRightToLeft/>' + protectOptsXml + '</WorksheetOptions>\n</Worksheet>\n</Workbook>';
 
     const blob = new Blob(["\uFEFF" + xml], { type: "application/vnd.ms-excel;charset=utf-8;" });
     triggerDownload(blob, (sheet.title || "كشف_الحضور_والنبطشيات") + ".xls");
@@ -851,6 +913,8 @@
     getDaysInMonth: getDaysInMonth,
     getDayInfo: getDayInfo,
     parseDayCell: parseDayCell,
+    normalizeNationalId: normalizeNationalId,
+    isValidNationalId: isValidNationalId,
     getSheetColumns: getSheetColumns,
     computeSheetMatrix: computeSheetMatrix,
     createUnifiedSheet: createUnifiedSheet,
